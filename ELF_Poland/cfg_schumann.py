@@ -1,0 +1,145 @@
+"""
+cfg_schumann.py -- settings for the Schumann-resonance analysis (default config).
+Edit the values here; cfg_mains.py takes everything from this file and overrides a few settings.
+"""
+
+# ---- Input / output ---------------------------------------------------------
+DATA_ROOT   = 'egzotakert'   # folder containing the YYYYMMDD directories
+OUTPUT_DIR  = DATA_ROOT         # base output folder (relative paths are taken relative
+                                # to the folder of this script)
+SUBDIR_SPECTRA      = 'spectra'
+SUBDIR_TIMESERIES   = 'timeseries'
+SUBDIR_POLARIZATION = 'polarization'
+DAYS        = None              # None = all days found, or e.g. ['20261024', '20261025']
+SKIP_EXISTING = False           # True: skip a day if all its PNGs already exist
+
+FS            = 3000.0          # sampling frequency [Hz]
+FILE_LEN_SEC  = 300.0           # nominal file length [s] (used for gap detection)
+MIN_FILE_SEC  = 10.0            # files shorter than this are ignored
+
+# ---- Pre-processing ---------------------------------------------------------
+REMOVE_DC     = True            # the calibrated ADC data has a large offset (mid-scale);
+                                # offset = mean of the first valid file of the day
+
+# ---- Filtering (applied to spectra, time series and polarization) -----------
+# Filter state is carried over between consecutive files (no edge transients
+# at the 5-minute boundaries); it is reset after a gap in the data.
+# NOTE: both channels get the identical filter, so the phase/angle relation is kept.
+HP_ENABLE        = False        # high-pass (removes drift / residual DC)
+HP_CUTOFF_HZ     = 0.5          # [Hz]
+HP_ORDER         = 2            # Butterworth order
+
+LP_ENABLE        = True         # low-pass
+LP_CUTOFF_HZ     = 25.0         # -3 dB corner [Hz]
+LP_ORDER         = 8            # Butterworth order (higher = steeper)
+
+NOTCH_ENABLE     = False        # mains hum removal
+NOTCH_FREQ_HZ    = 50.0         # fundamental of the mains hum [Hz]
+NOTCH_N_HARMONICS = 3           # 3 -> 50, 100, 150 Hz
+NOTCH_BW_HZ      = 1.0          # -3 dB width of each notch [Hz]
+
+# ---- Spectral estimation ----------------------------------------------------
+NFFT          = 2**14           # FFT size [samples]  -> df = FS/NFFT = 0.183 Hz
+OVERLAP       = 0.5             # segment overlap, 0 ... <1
+WINDOW        = 'hann'          # any scipy.signal window name
+DETREND       = 'constant'      # 'constant', 'linear' or False
+FMIN          = 1.0             # plotted frequency range [Hz]
+FMAX          = 25.0
+SPEC_AVG_SEC  = 60.0            # time resolution of the dynamic spectrum [s]
+                                # (PSD segments are averaged within these bins)
+
+# ---- Spectra figure ---------------------------------------------------------
+SPEC_FREQ_LOG = False           # log frequency axis for the dynamic spectrum
+SPEC_CMAP     = 'viridis'
+SPEC_CLIM     = None            # None = auto, COMMON to Bx, By and total (percentiles below),
+                                # or (vmin, vmax) in pT/sqrt(Hz), e.g. (1e-1, 1e1)
+SPEC_CLIM_PCT = (5, 99.5)       # percentiles used for the auto color range
+SPEC_WIDTH_RATIOS = (4, 1.4)    # width of dynamic spectrum : day-spectrum panel
+SPEC_FIGSIZE  = (16, 12)
+SPEC_DPI      = 120
+
+# ---- Day-spectrum (right-hand ASD panel) ------------------------------------
+ASD_STAT      = 'mean'          # 'mean'   = sqrt(mean PSD), dominated by strong bursts
+                                # 'median' = median of the 1-min ASDs, robust background
+ASD_XLIM      = None            # None = auto, identical for all panels; or (lo, hi) in pT/sqrt(Hz)
+
+# ---- Peak markers on the day spectrum ---------------------------------------
+PEAK_ENABLE       = True
+PEAK_N            = 3           # number of peaks marked per panel
+PEAK_FMIN         = 5.0         # search range for peaks [Hz]
+PEAK_FMAX         = 25.0
+PEAK_MIN_SEP_HZ   = 3.0         # minimum distance between two marked peaks [Hz]
+PEAK_MIN_WIDTH_HZ = 0.0         # 0 = any peak; ~1.0 ignores narrow interference lines
+                                # and favours broad resonances (Schumann modes)
+PEAK_RANK         = 'prominence'  # 'prominence' or 'height'
+PEAK_LABEL        = 'legend'    # 'legend', 'text' (next to marker) or 'both'
+PEAK_COLORS       = ('red', 'orange', 'magenta')
+PEAK_MARK_SPEC    = True        # also draw small triangles at the left edge of the
+                                # dynamic spectra at the peak frequencies
+PEAK_TARGETS_HZ   = ()          # () = search peaks automatically; or fixed target frequencies,
+                                # e.g. (50, 150, 250): the maximum within +-PEAK_TARGET_TOL_HZ
+                                # of each target is marked instead
+PEAK_TARGET_TOL_HZ = 1.0
+
+# ---- Polarization / direction figure ----------------------------------------
+POL_ENABLE    = True
+POL_FREQS     = None            # None = use the peaks of the TOTAL HORIZONTAL day spectrum,
+                                # or a list of centre frequencies, e.g. [7.8, 14.1, 20.3]
+POL_BAND_HZ   = 1.0             # width of the analysis band around each frequency [Hz]
+POL_AVG_SEC   = 300.0           # averaging time of one direction estimate [s]
+                                # (rounded to a multiple of SPEC_AVG_SEC)
+POL_MIN_DOP   = 0.2             # use only estimates with degree of polarization >= this (0...1)
+POL_WEIGHT    = 'none'          # rose weighting: 'none' (each estimate counts once) or 'power'
+POL_ROSE_BINS = 36              # bins on the full 360 deg rose (36 -> 10 deg)
+POL_BY_POSITIVE = 'east'        # 'east' or 'west': which way By is positive (check your coil!)
+POL_AZIMUTH_OFFSET_DEG = 0.0    # added to the bearing, e.g. magnetic declination if the coils
+                                # were aligned to magnetic north, or a known coil rotation
+POL_FIGSIZE   = (16, 11)
+POL_DPI       = 120
+POL_SHOW_ELLIPTICITY = True     # extra row: ellipticity (Stokes V) vs time
+POL_SHOW_SCATTER     = True     # extra row: bearing vs band amplitude (test for a two-source mix)
+POL_SCATTER_CENTERED = True     # bearing drawn relative to the mean axis (no 0/180 wrap-around)
+POL_SCATTER_BINS     = 8        # amplitude bins of the trend line in that scatter plot
+
+# ---- Schumann resonance analysis (heading + peak tracking) ------------------
+SR_ENABLE        = True
+SR_MODES_HZ      = (7.8, 14.1, 20.3)     # nominal frequencies of the first 3 Schumann modes
+SR_SEARCH_HZ     = ((6.3, 9.3), (12.3, 15.8), (18.3, 22.3))   # peak search / fit window per mode
+SR_BAND_HZ       = 2.0                   # width of the band around each nominal frequency used
+                                         # for bearing and band ASD [Hz]
+SR_LINE_MASK     = ((16.67, 0.4), (20.12, 0.4))   # (centre, half-width) [Hz] of man-made lines that
+                                         # are cut out of ALL Schumann analyses; () = none.
+                                         # half-width >= 0.4 Hz is needed because of the
+                                         # leakage of the Hann window (+-2 bins = +-0.37 Hz)
+SR_CORRECT_FILTER = True                 # divide PSD by the filter's |H(f)|^2 (compensates the
+                                         # low-pass slope near 20 Hz)
+SR_AVG_SEC       = 300.0                 # one bearing / band-ASD estimate every ... [s]
+SR_MIN_DOP       = 0.2                   # bearing estimates need a degree of polarization >= this
+SR_MEAN_BIN_SEC  = 1800.0                # time resolution of the multi-day mean curves [s]
+SR_MEAN_STAT     = 'mean'                # band-ASD average over days: 'mean' or 'median'
+SR_TRACK_SEC     = 3600.0                # one peak-frequency estimate every ... [s]
+SR_TRACK_STAT    = 'median'              # spectrum used for the fit: 'median' (robust against
+                                         # lightning bursts) or 'mean' of the 1-min PSDs
+SR_TRACK_MIN_BINS = 10                   # minimum number of 1-min PSDs for one estimate
+SR_PEAK_METHOD   = 'lorentz'             # 'lorentz' (Lorentzian + linear background) or 'max'
+SR_SMOOTH_BINS   = 3                     # PSD smoothing (odd number of bins) before locating the
+                                         # maximum; use 1 for narrow lines (mains)
+SR_NAME          = 'Schumann'            # names used in the titles / file names of the SR_* plots
+SR_MODE_WORD     = 'mode'                # e.g. 'harmonic' for the mains analysis
+SUBDIR_SR_HEADING = 'schumann_heading'
+SUBDIR_SR_TRACE   = 'schumann_trace'
+SUBDIR_SR_CACHE   = 'schumann_cache'     # small .npz per day, used for the multi-day plots
+SUBDIR_SR_AMPLITUDE = 'schumann_amplitude'
+SR_COMPONENTS    = ('Bx', 'By', 'H')     # components analysed SEPARATELY (amplitude, peak tracking);
+                                         # 'H' = total horizontal sqrt(Sxx+Syy). e.g. ('Bx', 'By')
+SR_AMP_SHARE_Y   = True                  # same y axis for Bx / By / H in the amplitude plots
+SR_AMP_FIGSIZE   = (15, 11)
+SR_HEADING_FIGSIZE = (15, 9)
+SR_TRACE_FIGSIZE   = (18, 5.5)
+SR_DPI             = 120
+
+# ---- Time series figure -----------------------------------------------------
+TS_MAX_POINTS = 20000           # max. plotted points per channel and day
+                                # (min/max envelope per time bin, so peaks are preserved)
+TS_FIGSIZE    = (16, 6)
+TS_DPI        = 120
