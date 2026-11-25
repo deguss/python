@@ -10,10 +10,10 @@ OUTPUT_DIR  = DATA_ROOT         # base output folder (relative paths are taken r
 SUBDIR_SPECTRA      = 'spectra'
 SUBDIR_TIMESERIES   = 'timeseries'
 SUBDIR_POLARIZATION = 'polarization'
-DAYS        = None              # None = all days found, or e.g. ['20261024', '20261025']
+DAYS        = None #['20261116', '20261117']              # None = all days found, or e.g. ['20261024', '20261025']
 SKIP_EXISTING = False           # True: skip a day if all its PNGs already exist
 
-FS            = 3000.0          # sampling frequency [Hz]
+FS           = 1250e3 / 416          # sampling frequency roughly 3000 [Hz]
 FILE_LEN_SEC  = 300.0           # nominal file length [s] (used for gap detection)
 MIN_FILE_SEC  = 10.0            # files shorter than this are ignored
 
@@ -29,21 +29,22 @@ HP_ENABLE        = False        # high-pass (removes drift / residual DC)
 HP_CUTOFF_HZ     = 0.5          # [Hz]
 HP_ORDER         = 2            # Butterworth order
 
-LP_ENABLE        = True         # low-pass
+LP_ENABLE        = False         # low-pass
 LP_CUTOFF_HZ     = 25.0         # -3 dB corner [Hz]
 LP_ORDER         = 8            # Butterworth order (higher = steeper)
 
-NOTCH_ENABLE     = False        # mains hum removal
-NOTCH_FREQ_HZ    = 50.0         # fundamental of the mains hum [Hz]
-NOTCH_N_HARMONICS = 3           # 3 -> 50, 100, 150 Hz
+NOTCH_ENABLE     = True        # mains hum removal
+NOTCH_FREQ_HZ    = 16.67         # fundamental of the mains hum [Hz]
+NOTCH_N_HARMONICS = 1           # 3 -> 50, 100, 150 Hz
 NOTCH_BW_HZ      = 1.0          # -3 dB width of each notch [Hz]
 
 # ---- Spectral estimation ----------------------------------------------------
-NFFT          = 2**14           # FFT size [samples]  -> df = FS/NFFT = 0.183 Hz
+NFFT          = 2**14           # FFT size [samples]  2**14-> df = FS/NFFT = 0.183 Hz
+                                # FFT size 2**16  -> df = FS/NFFT = 0.046 Hz
 OVERLAP       = 0.5             # segment overlap, 0 ... <1
 WINDOW        = 'hann'          # any scipy.signal window name
 DETREND       = 'constant'      # 'constant', 'linear' or False
-FMIN          = 1.0             # plotted frequency range [Hz]
+FMIN          = 0             # plotted frequency range [Hz]
 FMAX          = 25.0
 SPEC_AVG_SEC  = 60.0            # time resolution of the dynamic spectrum [s]
                                 # (PSD segments are averaged within these bins)
@@ -66,9 +67,9 @@ ASD_XLIM      = None            # None = auto, identical for all panels; or (lo,
 # ---- Peak markers on the day spectrum ---------------------------------------
 PEAK_ENABLE       = True
 PEAK_N            = 3           # number of peaks marked per panel
-PEAK_FMIN         = 5.0         # search range for peaks [Hz]
-PEAK_FMAX         = 25.0
-PEAK_MIN_SEP_HZ   = 3.0         # minimum distance between two marked peaks [Hz]
+PEAK_FMIN         = 5         # search range for peaks [Hz]
+PEAK_FMAX         = 25
+PEAK_MIN_SEP_HZ   = 3         # minimum distance between two marked peaks [Hz]
 PEAK_MIN_WIDTH_HZ = 0.0         # 0 = any peak; ~1.0 ignores narrow interference lines
                                 # and favours broad resonances (Schumann modes)
 PEAK_RANK         = 'prominence'  # 'prominence' or 'height'
@@ -79,13 +80,13 @@ PEAK_MARK_SPEC    = True        # also draw small triangles at the left edge of 
 PEAK_TARGETS_HZ   = ()          # () = search peaks automatically; or fixed target frequencies,
                                 # e.g. (50, 150, 250): the maximum within +-PEAK_TARGET_TOL_HZ
                                 # of each target is marked instead
-PEAK_TARGET_TOL_HZ = 1.0
+PEAK_TARGET_TOL_HZ = 1
 
 # ---- Polarization / direction figure ----------------------------------------
 POL_ENABLE    = True
 POL_FREQS     = None            # None = use the peaks of the TOTAL HORIZONTAL day spectrum,
                                 # or a list of centre frequencies, e.g. [7.8, 14.1, 20.3]
-POL_BAND_HZ   = 1.0             # width of the analysis band around each frequency [Hz]
+POL_BAND_HZ   = 0.1             # width of the analysis band around each frequency [Hz]
 POL_AVG_SEC   = 300.0           # averaging time of one direction estimate [s]
                                 # (rounded to a multiple of SPEC_AVG_SEC)
 POL_MIN_DOP   = 0.2             # use only estimates with degree of polarization >= this (0...1)
@@ -107,7 +108,7 @@ SR_MODES_HZ      = (7.8, 14.1, 20.3)     # nominal frequencies of the first 3 Sc
 SR_SEARCH_HZ     = ((6.3, 9.3), (12.3, 15.8), (18.3, 22.3))   # peak search / fit window per mode
 SR_BAND_HZ       = 2.0                   # width of the band around each nominal frequency used
                                          # for bearing and band ASD [Hz]
-SR_LINE_MASK     = ((16.67, 0.4), (20.12, 0.4))   # (centre, half-width) [Hz] of man-made lines that
+SR_LINE_MASK     = ((16.67, 0.4),)   # (centre, half-width) [Hz] of man-made lines that
                                          # are cut out of ALL Schumann analyses; () = none.
                                          # half-width >= 0.4 Hz is needed because of the
                                          # leakage of the Hann window (+-2 bins = +-0.37 Hz)
@@ -143,3 +144,27 @@ TS_MAX_POINTS = 20000           # max. plotted points per channel and day
                                 # (min/max envelope per time bin, so peaks are preserved)
 TS_FIGSIZE    = (16, 6)
 TS_DPI        = 120
+
+# ---- time-signal segments (run_segments.py) -----------------------------------
+# Each segment: start (UTC), dur (s), filter, title.  filter = None (raw, DC removed) | 'config' |
+# dict(hp=, lp=, bp=(lo, hi), notch=(f0, bandwidth), order=)  -- applied zero-phase before cutting.
+SEGMENTS = (
+#    dict(start='2026-11-16 05:30:00', dur=60,  filter=dict(lp=25.0),  title='not yet present'),
+#    dict(start='2026-11-16 05:59:30', dur=60,  filter=dict(lp=25.0),  title='0600 turning on'),
+#    dict(start='2026-11-16 07:00:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
+#    dict(start='2026-11-16 07:15:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
+#    dict(start='2026-11-16 07:30:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
+ #   dict(start='2026-11-16 17:00:00', dur=60,  filter=dict(lp=25.0),  title='present'),
+#    dict(start='2026-11-16 17:30:30', dur=60,  filter=dict(lp=25.0),  title='present'),
+#    dict(start='2026-11-16 17:59:30', dur=60, filter=dict(lp=25.0),   title='1800 turning off'),
+#    dict(start='2026-11-16 18:05:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
+#    dict(start='2026-11-16 18:30:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
+   dict(start='2026-11-24 11:30:00', dur=120,  filter=dict(lp=25.0),  title='chasing'),  
+)
+SEG_DIR         = 'segments'     # sub-folder of OUTPUT_DIR
+SEG_HODOGRAPH   = True           # extra panel: Bx-vs-By trajectory (polarization ellipse)
+SEG_SHOW_TOTAL  = False          # extra row: |B horizontal| = sqrt(Bx^2 + By^2)
+SEG_REMOVE_DC   = 'segment'      # 'segment' (file mean, then segment mean), 'file' (file mean only), or None
+SEG_MAX_POINTS  = 100000         # longer segments are drawn as a min/max envelope
+SEG_FIGSIZE     = (15, 7)
+SEG_DPI         = 130

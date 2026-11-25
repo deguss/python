@@ -21,7 +21,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 CFG_NAME = sys.argv[1] if len(sys.argv) > 1 else 'schumann'
-CFG_NAME = 'mains'
+#CFG_NAME = 'subhertz'
 C = importlib.import_module(f'cfg_{CFG_NAME}')
 
 import elf_core as core
