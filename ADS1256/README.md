@@ -1,0 +1,131 @@
+# ADS1256 Python tools
+
+This folder contains several standalone Tkinter tools for the ADS1256 data
+logger. The notes below describe what the Python code currently does; the
+firmware source is not in this folder, so command effects and firmware-side
+parsing are not independently verified here.
+
+## Live USB client (`main.py`)
+
+Run `main.py` to start the current live client. Its `__main__` block creates a
+Tk window, attaches `USBserial` as `window.usb` and `Data` as `window.data`,
+then enters Tk's event loop.
+
+The live data path is:
+
+1. `USBserial.serial_ports()` lists serial ports. `openSerial()` opens the
+   selected port with a 3-second timeout, resets the sample buffer without
+   clearing pending serial input, and starts `timerCallBack()`.
+2. `timerCallBack()` runs on Tk's main thread and polls every 20 ms using
+   `window.after()`. Incoming bytes are accumulated in a persistent receive
+   buffer; a frame is parsed only after its complete 12-byte header and
+   `length * 4` payload are available.
+3. The header fields, as named in the code, are `length` (uint16 sample
+   count), `sps` (uint16 sample rate), `epochtime` (uint32), `gain` (uint8),
+   `channel` (uint8), and `res16` (uint16 reserved field). The payload is
+   interpreted as `length` signed 32-bit integers and converted to
+   millivolts with `raw / 2**23 * 5000`.
+4. `addSamples()` appends each converted payload array to `cbuf`, a deque
+   whose maximum length is `BUFFERSIZE` (`50 * 60`). That limit counts
+   appended arrays/packets, not individual samples.
+5. `Data.initTimer()` schedules `Data.updatePlot()` every 500 ms on Tk's main
+   thread. The plot uses the selected trailing time window and the reported
+   sample rate, and caps the displayed trace at 5,000 points. This display
+   sampling does not discard or downsample the received sample arrays kept in
+   `cbuf`. The timestamp and metadata fields in each packet are not used by
+   this live plot.
+
+Relevant functions in `main.py`: `USBserial.openSerial`,
+`USBserial.timerCallBack`, `USBserial.addSamples`, `USBserial.resetBuf`,
+`USBserial.command_ADS`, `USBserial.query_ADS`, `USBserial.set_command`,
+`USBserial.get_command`, `USBserial.update`, `Data.initTimer`, and
+`Data.updatePlot`.
+
+### Commands the GUI sends
+
+`command_ADS(cmd)` writes `cmd.encode('utf-8')` directly to the serial port;
+the Python code adds no newline or other terminator. The GUI sends:
+
+| Command | Where/how it is used |
+| --- | --- |
+| `CONF:CHAN?` | `get_command()` query; returned bytes are converted to `int`. |
+| `CONF:SPS?` | `get_command()` query; returned bytes are converted to `int`. |
+| `CONF:CHAN <n>` | `set_command()` writes the selected channel value (`1`, `2`, or `4`). |
+| `CONF:SPS <n>` | `set_command()` writes the selected numeric sample-rate key. |
+| `INIT:DLOG` | `update("start")`, when the internal SD-card checkbox is selected. |
+| `INIT:ELOG` | `update("start")`, when the computer-via-USB checkbox is selected. |
+| `ABOR:DLOG` | `update("stop")`, when the internal SD-card checkbox is selected. |
+| `ABOR:ELOG` | `update("stop")`, when the computer-via-USB checkbox is selected. |
+| `*RST` | Reset button sends this command and then closes the serial port. |
+
+For queries, `query_ADS()` writes the query and waits 100 ms for a reply. It
+does not clear pending input and refuses to query while USB recording is
+active or when sample bytes are already pending, because the protocol does
+not distinguish query replies from binary sample data. The Python code does
+not define the response framing, validate the response, or establish that
+100 ms is sufficient. Command names and their UI labels show intended use,
+but firmware behavior cannot be confirmed from this Python-only folder.
+
+The displayed sample-rate labels are mapped in `USBserial.initUI()`:
+`2` is shown as `2.5Hz`, `5` as `5Hz`, `10` as `10Hz`, `15` as `15Hz`,
+`25` as `25Hz`, `30` as `30Hz`, `50` as `50Hz`, `60` as `60Hz`,
+`100` as `100Hz`, `500` as `500Hz`, `1000` as `1kHz`, `2000` as `2kHz`,
+`3750` as `3.75kHz`, `7500` as `7.5kHz`, `15000` as `15kHz`, and `30000`
+as `30kHz`. The selected numeric key, not the label, is sent in `CONF:SPS`.
+
+### Current UI gaps visible in code
+
+In `main.py`, `USBserial.openFile()` remains a placeholder. The live plot
+starts maximized when supported by the platform window manager. It supports
+selectable time windows, autoscaling, a major grid, and a **Clear data**
+control. The `Plot options` frame is below the configuration controls. It
+offers checkboxes for amplitude spectrum, histogram, and spectrogram. The
+time series is always shown; spectrum and histogram are mutually exclusive
+right-hand panels, so at most two plots are visible. With neither selected,
+the time series uses the full plot width. The histogram uses the same
+selected time window as the time series.
+
+The spectrum window selector offers 10 seconds, 60 seconds, 3 minutes,
+5 minutes, and 10 minutes. Each selection uses that entire trailing interval
+of full-resolution buffered samples. The `Save spectra PNG` and
+`Save timeseries PNG` checkboxes save snapshots every minute; the spectrum
+uses the selected spectrum interval and the time series uses its selected
+window. `Save spectrogram every hour` saves the accumulated spectrogram once
+per hour. The first enabled save option prompts for an output directory, which
+is reused by the other save options.
+
+The spectrogram is a separate window. It starts at the beginning of each
+USB capture session (UTC), waits for a complete minute of samples, then adds
+one averaged spectral row per completed minute. Its x-axis grows throughout
+the session, the left edge is marked with the UTC start time (`HH:MM`), and
+its title includes the UTC start date. Only the unfinished minute of raw
+samples and the compact spectral rows are retained for this view; FFT
+calculation runs in a worker thread. **Clear data** clears the in-memory
+time-series and spectrogram data and starts a fresh UTC spectrogram session;
+it does not delete saved files. Time series, spectrum, and histogram use the
+same red channel color. Empty-buffer status polling does not overwrite the
+sample-rate selector; the reported rate is read from settings or sample
+frames.
+
+## Offline binary analysis (`binPlotter.py`)
+
+Run `binPlotter.py` to load a `.bin` recording, optionally load a same-basename
+`.txt` log, inspect block timing, and plot a selected time range. It expects
+the same 12-byte `'<HHIBBH'` header followed by `length` int32 values.
+`BinPlotterApp.read_blocks_thread()` builds time and value arrays, checks
+timestamp drift, and writes `_times.dat`, `_values.dat`, and a `.npz` metadata
+file. `plot_data()` supports time-series plotting and, for a selected span,
+an amplitude spectrum or spectrogram. It displays plots interactively; the
+code does not save these plots as PNG files.
+
+`load_npz.py` is a separate `.npz` variable viewer with an optional
+interactive Python shell and test-signal analysis. `helper.py` contains
+`epoch_to_datetime()`, which subtracts 27 seconds before converting the epoch.
+
+## Other serial examples
+
+`menu.py` and `usb_serial.py` are separate runnable GUI examples, not the
+entry point used by `main.py`. Their serial readers unpack a different header,
+`'<HHIHBB'` (including `time`, `res16`, `res8`, and `channels` fields).
+Do not assume that layout is interchangeable with the `main.py` / `binPlotter.py`
+layout without checking which firmware build is connected.
