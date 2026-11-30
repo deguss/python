@@ -58,6 +58,9 @@ the Python code adds no newline or other terminator. The GUI sends:
 | `ABOR:ELOG` | `update("stop")`, when the computer-via-USB checkbox is selected. |
 | `*RST` | Reset button sends this command and then closes the serial port. |
 
+The **Start recording** button is enabled only while the serial port is open
+and at least one recording destination (internal SD card or USB) is selected.
+
 For queries, `query_ADS()` writes the query and waits 100 ms for a reply. It
 does not clear pending input and refuses to query while USB recording is
 active or when sample bytes are already pending, because the protocol does
@@ -85,27 +88,43 @@ right-hand panels, so at most two plots are visible. With neither selected,
 the time series uses the full plot width. The histogram uses the same
 selected time window as the time series.
 
-The spectrum window selector offers 10 seconds, 60 seconds, 3 minutes,
+The spectrum window selector offers 10 seconds, 30 seconds, 60 seconds, 3 minutes,
 5 minutes, and 10 minutes. Each selection uses that entire trailing interval
 of full-resolution buffered samples. The `Save spectra PNG` and
 `Save timeseries PNG` checkboxes save snapshots every minute; the spectrum
 uses the selected spectrum interval and the time series uses its selected
-window. `Save spectrogram every hour` saves the accumulated spectrogram once
-per hour. The first enabled save option prompts for an output directory, which
-is reused by the other save options.
+window. These two recurring saves target UTC minute boundaries (`:00`) and
+include a numeric suffix if a timestamped file already exists.
+`Save spectrogram every hour` saves the accumulated spectrogram once per
+hour. The first enabled save option prompts for an output directory, which is
+reused by the other save options.
 
 The spectrogram is a separate window. It starts at the beginning of each
-USB capture session (UTC), waits for a complete minute of samples, then adds
-one averaged spectral row per completed minute. Its x-axis grows throughout
-the session, the left edge is marked with the UTC start time (`HH:MM`), and
-its title includes the UTC start date. Only the unfinished minute of raw
-samples and the compact spectral rows are retained for this view; FFT
-calculation runs in a worker thread. **Clear data** clears the in-memory
-time-series and spectrogram data and starts a fresh UTC spectrogram session;
-it does not delete saved files. Time series, spectrum, and histogram use the
-same red channel color. Empty-buffer status polling does not overwrite the
+USB capture session (UTC). It waits for the first 20 seconds of samples, then
+adds a spectral row every 10 seconds using overlapping 20-second Hann-window
+FFTs (0.05 Hz bin spacing before display reduction), providing 20x finer
+frequency spacing than the earlier one-second FFT. The displayed frequency
+range is capped at 25 Hz and the spectrogram uses `viridis`. FFT work runs in
+a worker thread. Raw samples for only the unfinished analysis window are
+retained in memory; every completed session row is spooled to a temporary
+file, while the rendered image is reduced to at most 2,000 time rows. This
+preserves the full session record without unbounded plot-image memory. Its
+x-axis communicates total elapsed duration, the left edge is marked with the
+UTC start time (`HH:MM`), and its title includes the UTC start date.
+**Clear data** clears the in-memory time-series and starts a fresh
+spectrogram session; it does not delete saved files.
+
+The optional **Low-pass filter** applies a sixth-order elliptic SOS filter to
+the plotted time series and to spectrum, histogram, and spectrogram analysis.
+The cutoff defaults to 25.0 Hz and must be below half the selected sample
+rate; invalid values are reported in the options panel and suppress the
+filtered trace rather than silently displaying unfiltered data. Filtered
+time-series redraws run once per second. Histogram mean (`mu`) and standard
+deviation (`sigma`) are computed on the initial histogram and then at most
+once every five seconds. Time series, spectrum, and histogram use the same
+red channel color. Empty-buffer status polling does not overwrite the
 sample-rate selector; the reported rate is read from settings or sample
-frames.
+frames. SciPy is required by the live client for the elliptic filter feature.
 
 ## Offline binary analysis (`binPlotter.py`)
 

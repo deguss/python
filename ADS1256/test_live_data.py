@@ -1,23 +1,34 @@
 import struct
+import os
+import tempfile
 import unittest
+import datetime as dt
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import Mock
 
 import numpy as np
+from matplotlib.figure import Figure
 
 from main import (
     Data,
+    SPECTROGRAM_CMAP,
+    SessionSpectrogramRows,
     USBserial,
+    apply_lowpass_filter,
     build_histogram,
     build_rolling_trace,
     calculate_spectrogram,
     calculate_spectrum,
+    design_lowpass_filter,
     extract_complete_frames,
     format_elapsed,
+    histogram_stats_due,
     latest_samples,
+    next_minute_boundary,
     parse_interval_seconds,
     SessionSpectrogramBuffer,
+    unique_output_path,
 )
 
 
@@ -92,35 +103,61 @@ class RollingTraceTests(unittest.TestCase):
         frequencies, _ = calculate_spectrum(spectrum_window, sps=5)
         self.assertAlmostEqual(frequencies[1] - frequencies[0], 1 / 60)
 
-    def test_spectrogram_generates_bounded_time_frequency_grid(self):
-        samples = np.sin(np.arange(20 * 100) * (2 * np.pi * 5 / 100))
+    def test_spectrogram_uses_overlapping_twenty_second_fft_windows(self):
+        samples = np.sin(np.arange(30 * 100) * (2 * np.pi * 5 / 100))
 
         times, frequencies, magnitude = calculate_spectrogram(samples, sps=100)
 
-        self.assertEqual(magnitude.shape[1], 20)
+        self.assertEqual(magnitude.shape[1], 2)
         self.assertLessEqual(magnitude.shape[0], 512)
         self.assertGreater(frequencies[-1], 0)
-        self.assertAlmostEqual(times[-1], 19.5)
+        self.assertAlmostEqual(frequencies[1] - frequencies[0], 0.05)
+        np.testing.assert_allclose(times, [10, 20])
 
-    def test_spectrogram_buffer_emits_only_complete_minutes_and_resets(self):
+    def test_spectrogram_buffer_emits_after_warmup_then_every_ten_seconds(self):
         buffer = SessionSpectrogramBuffer(sps=2)
 
-        self.assertEqual(buffer.add_samples(np.arange(119)), [])
-        completed = buffer.add_samples(np.arange(119, 240))
-        self.assertEqual([minute for minute, _ in completed], [1, 2])
-        np.testing.assert_array_equal(completed[0][1], np.arange(120))
-        np.testing.assert_array_equal(completed[1][1], np.arange(120, 240))
-        self.assertEqual(buffer.pending_count, 0)
+        self.assertEqual(buffer.add_samples(np.arange(39)), [])
+        first = buffer.add_samples(np.array([39]))
+        self.assertEqual([row for row, _ in first], [1])
+        np.testing.assert_array_equal(first[0][1], np.arange(40))
+        second = buffer.add_samples(np.arange(40, 60))
+        self.assertEqual([row for row, _ in second], [2])
+        np.testing.assert_array_equal(second[0][1], np.arange(20, 60))
+        self.assertEqual(buffer.pending_count, 20)
 
         buffer.reset(sps=2)
-        self.assertEqual(buffer.completed_minutes, 0)
-        self.assertEqual(buffer.add_samples(np.arange(119)), [])
-        self.assertEqual(buffer.add_samples(np.array([119]))[0][0], 1)
+        self.assertEqual(buffer.completed_windows, 0)
+        self.assertEqual(buffer.add_samples(np.arange(39)), [])
+        self.assertEqual(buffer.add_samples(np.array([39]))[0][0], 1)
+
+    def test_session_spectrogram_spools_all_rows_and_bounds_rendered_grid(self):
+        rows = SessionSpectrogramRows()
+        try:
+            for value in range(10):
+                rows.append(np.full(4, value))
+            self.assertEqual(len(rows), 10)
+            rendered = rows.plot_rows(max_rows=3)
+            self.assertEqual(rendered.shape, (3, 4))
+            np.testing.assert_allclose(rendered[:, 0], [1.5, 5.5, 8.5])
+        finally:
+            rows.close()
+
+    def test_spectrogram_session_reset_discards_old_spooled_rows(self):
+        data = Data.__new__(Data)
+        data._session_rows = SessionSpectrogramRows()
+        data._session_rows.append(np.array([1.0, 2.0]))
+
+        data._resetSessionRows()
+
+        self.assertEqual(len(data._session_rows), 0)
+        data._session_rows.close()
+        self.assertEqual(SPECTROGRAM_CMAP, "viridis")
 
     def test_spectrum_windows_support_long_low_rate_intervals(self):
         samples = np.arange(600, dtype=float)
         for value, seconds in (
-                ("10s", 10), ("60s", 60), ("3min", 180),
+                ("10s", 10), ("30s", 30), ("60s", 60), ("3min", 180),
                 ("5min", 300), ("10min", 600)):
             self.assertEqual(parse_interval_seconds(value), seconds)
             self.assertEqual(
@@ -162,6 +199,9 @@ class QuerySafetyTests(unittest.TestCase):
         usb.l4 = Mock()
         usb.act1Button = Mock()
         usb.spsbox = Mock()
+        usb.ser = Mock(is_open=True)
+        usb.check1var = Mock(get=Mock(return_value=1))
+        usb.check2var = Mock(get=Mock(return_value=0))
 
         output = StringIO()
         with redirect_stdout(output):
@@ -171,6 +211,76 @@ class QuerySafetyTests(unittest.TestCase):
         usb.spsbox.set.assert_not_called()
         usb.act1Button.configure.assert_called_with(state='normal')
         self.assertEqual(output.getvalue(), '')
+
+    def test_start_recording_requires_at_least_one_selected_destination(self):
+        usb = USBserial.__new__(USBserial)
+        usb.ser = Mock(is_open=True)
+        usb.act1Button = Mock()
+        usb.check1var = Mock(get=Mock(return_value=0))
+        usb.check2var = Mock(get=Mock(return_value=0))
+
+        usb._updateStartButtonState()
+        usb.act1Button.configure.assert_called_with(state='disabled')
+
+        usb.check2var.get.return_value = 1
+        usb._updateStartButtonState()
+        usb.act1Button.configure.assert_called_with(state='normal')
+
+        usb.check2var.get.return_value = 0
+        usb._updateStartButtonState()
+        usb.act1Button.configure.assert_called_with(state='disabled')
+
+
+class PlotEnhancementTests(unittest.TestCase):
+    def test_elliptic_lowpass_filter_is_sos_stable_and_rejects_bad_nyquist(self):
+        sos = design_lowpass_filter(1000, 25.0)
+        self.assertEqual(sos.shape, (3, 6))
+        self.assertTrue(np.all(np.isfinite(sos)))
+        with self.assertRaisesRegex(ValueError, "below Nyquist"):
+            design_lowpass_filter(40, 25.0)
+
+        t = np.arange(1000) / 1000
+        mixed = np.sin(2 * np.pi * 5 * t) + np.sin(2 * np.pi * 100 * t)
+        filtered = apply_lowpass_filter(mixed, 1000, 25.0)
+        self.assertLess(np.std(filtered[200:]), np.std(mixed[200:]))
+
+    def test_save_schedule_targets_next_utc_minute_and_names_are_unique(self):
+        now = dt.datetime(
+            2026, 12, 1, 12, 34, 12, 250000,
+            tzinfo=dt.timezone.utc)
+        delay, boundary = next_minute_boundary(now)
+        self.assertEqual(boundary.minute, 35)
+        self.assertEqual(boundary.second, 0)
+        self.assertAlmostEqual(delay, 47.75)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = unique_output_path(directory, "spectrum_UTC.png")
+            with open(path, 'wb'):
+                pass
+            next_path = unique_output_path(directory, "spectrum_UTC.png")
+            self.assertEqual(os.path.basename(next_path), "spectrum_UTC_001.png")
+
+    def test_histogram_statistics_are_scheduled_occasionally(self):
+        self.assertTrue(histogram_stats_due(10.0, None))
+        self.assertFalse(histogram_stats_due(14.9, 10.0))
+        self.assertTrue(histogram_stats_due(15.0, 10.0))
+
+    def test_histogram_legend_uses_cached_mean_and_standard_deviation(self):
+        data = Data.__new__(Data)
+        data.secondary_view = 'histogram'
+        data.spectrum_ax = Figure().add_subplot(111)
+        data._histogram_stats = None
+        data._histogram_stats_at = None
+        data.canvas = Mock()
+        counts, edges = np.histogram([1, 2, 3])
+
+        data._applyHistogram((counts, edges, (2.0, 1.0)), 10)
+        legend_text = data.spectrum_ax.get_legend().get_texts()[0].get_text()
+        self.assertIn("mu = 2", legend_text)
+        self.assertIn("sigma = 1", legend_text)
+
+        data._applyHistogram((counts, edges, None), 10)
+        self.assertEqual(data._histogram_stats, (2.0, 1.0))
 
 
 class PlotOptionTests(unittest.TestCase):
