@@ -14,6 +14,7 @@ from matplotlib.dates import num2date
 from datetime import timedelta, datetime, timezone
 import code # for interactive shell
 import traceback
+from recording import decode_sps
 
 
 FIXED_FORMAT_STR = '<HHIBBH'
@@ -104,6 +105,7 @@ class BinPlotterApp:
                 if len(header) != HEADER_SIZE:
                     raise ValueError("File too short or corrupted")
                 length, sps, epochtime, gain, channel, res16 = struct.unpack(FIXED_FORMAT_STR, header)
+                sps = decode_sps(sps)
 
                 block_size = HEADER_SIZE + (length * 4)  # int32 is 4 bytes
                 estimated_blocks = filesize // block_size
@@ -349,6 +351,7 @@ class BinPlotterApp:
                         break
                     try:
                         length, sps, epochtime, gain, channel, res16 = struct.unpack(FIXED_FORMAT_STR, header)
+                        sps = decode_sps(sps)
                     except struct.error:
                         break
 

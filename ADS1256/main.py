@@ -14,6 +14,7 @@ import time
 import tempfile
 from tkinter import filedialog, messagebox
 from scipy import signal
+from recording import BinaryRecordingWriter, decode_sps
 
 
 BUFFERSIZE=50*60
@@ -21,6 +22,8 @@ FIXED_FORMAT_STR = '<HHIBBH'
 HEADER_SIZE = struct.calcsize(FIXED_FORMAT_STR)
 MAX_DISPLAY_POINTS = 5000
 TRACE_COLOR = 'red'
+CHANNEL_NAMES = ('X', 'Y', 'Z', 'A')
+CHANNEL_COLORS = ('red', 'blue', 'green', 'magenta')
 MAX_SPECTROGRAM_BINS = 512
 MAX_SPECTROGRAM_DISPLAY_ROWS = 2000
 SPECTROGRAM_WINDOW_SECONDS = 20
@@ -61,13 +64,19 @@ def extract_complete_frames(rx_buffer):
     consumed = 0
     while len(rx_buffer) - consumed >= HEADER_SIZE:
         header = struct.unpack_from(FIXED_FORMAT_STR, rx_buffer, consumed)
-        length = header[0]
+        header = (header[0], decode_sps(header[1]), header[2],
+                  header[3], header[4], header[5])
+        length, channels = header[0], header[4]
+        if channels not in (1, 2, 4):
+            raise ValueError(f"Unsupported channel count in frame: {channels}")
         payload_start = consumed + HEADER_SIZE
-        frame_end = payload_start + length * np.dtype('<i4').itemsize
+        frame_end = payload_start + length * channels * np.dtype('<i4').itemsize
         if len(rx_buffer) < frame_end:
             break
         payload = bytes(rx_buffer[payload_start:frame_end])
         samples = np.frombuffer(payload, dtype='<i4').copy()
+        if channels > 1:
+            samples = samples.reshape(length, channels)
         frames.append((header, samples))
         consumed = frame_end
     if consumed:
@@ -75,7 +84,22 @@ def extract_complete_frames(rx_buffer):
     return frames
 
 
-def latest_samples(chunks, sps, duration):
+def _channel_view(samples, channel=None):
+    samples = np.asarray(samples)
+    if samples.ndim <= 1:
+        if channel not in (None, 0):
+            raise ValueError(f"Channel index {channel} is unavailable")
+        return samples.reshape(-1)
+    if samples.ndim != 2:
+        raise ValueError("Samples must be one- or two-dimensional")
+    if channel is None:
+        return samples
+    if channel < 0 or channel >= samples.shape[1]:
+        raise ValueError(f"Channel index {channel} is unavailable")
+    return samples[:, channel]
+
+
+def latest_samples(chunks, sps, duration, channel=None):
     """Return full-resolution samples from the requested trailing time window."""
     if sps <= 0 or duration <= 0:
         return np.array([], dtype=float)
@@ -85,14 +109,16 @@ def latest_samples(chunks, sps, duration):
     selected = []
     remaining = sample_count
     for chunk in reversed(chunks):
-        samples = np.asarray(chunk).reshape(-1)
-        if samples.size == 0:
+        samples = _channel_view(chunk, channel)
+        row_count = samples.shape[0]
+        if row_count == 0:
             continue
         selected.append(samples[-remaining:])
-        remaining -= min(samples.size, remaining)
+        remaining -= min(row_count, remaining)
         if remaining == 0:
             break
-    return np.concatenate(selected[::-1]) if selected else np.array([], dtype=float)
+    return (np.concatenate(selected[::-1], axis=0) if selected else
+            np.array([], dtype=float))
 
 
 def parse_interval_seconds(value):
@@ -168,12 +194,19 @@ def design_lowpass_filter(sps, cutoff_hz, order=LOWPASS_ORDER):
 
 
 def apply_lowpass_filter(samples, sps, cutoff_hz):
-    samples = np.asarray(samples).reshape(-1)
+    samples = np.asarray(samples)
     if samples.size == 0:
         return samples.astype(float, copy=True)
     sos = design_lowpass_filter(sps, cutoff_hz)
-    initial_state = signal.sosfilt_zi(sos) * samples[0]
-    filtered, _ = signal.sosfilt(sos, samples, zi=initial_state)
+    if samples.ndim == 1:
+        initial_state = signal.sosfilt_zi(sos) * samples[0]
+        filtered, _ = signal.sosfilt(sos, samples, zi=initial_state)
+        return filtered
+    filtered = np.empty(samples.shape, dtype=float)
+    for channel in range(samples.shape[1]):
+        initial_state = signal.sosfilt_zi(sos) * samples[0, channel]
+        filtered[:, channel], _ = signal.sosfilt(
+            sos, samples[:, channel], zi=initial_state)
     return filtered
 
 
@@ -199,8 +232,8 @@ def histogram_stats_due(now, last_computed, interval=HISTOGRAM_STATS_INTERVAL):
     return last_computed is None or now - last_computed >= interval
 
 
-def build_histogram(chunks, sps, duration, bins=100):
-    samples = latest_samples(chunks, sps, duration)
+def build_histogram(chunks, sps, duration, bins=100, channel=0):
+    samples = latest_samples(chunks, sps, duration, channel=channel)
     counts, edges = np.histogram(samples, bins=bins)
     return counts, edges
 
@@ -298,11 +331,11 @@ class SessionSpectrogramRows:
 
 
 def build_rolling_trace(chunks, sps, duration, max_points=MAX_DISPLAY_POINTS,
-                        filter_sos=None):
+                        filter_sos=None, channel=0):
     """Build a bounded display trace without reducing the retained raw samples."""
     if sps <= 0 or duration <= 0:
         return np.array([], dtype=float), np.array([], dtype=float)
-    arrays = [np.asarray(chunk).reshape(-1) for chunk in chunks]
+    arrays = [_channel_view(chunk, channel).reshape(-1) for chunk in chunks]
     total_samples = sum(samples.size for samples in arrays)
     if total_samples == 0:
         return np.array([], dtype=float), np.array([], dtype=float)
@@ -357,8 +390,10 @@ class USBserial(tk.Frame):
         self.sps=0                 
         self.ofname='nr_data'
         self.ofhandle=None
+        self.binary_writer = None
         self.ports=[]
         self.streaming = False
+        self.stopBinarySaving()
         self._rx_buffer = bytearray()
         self._poll_id = None
 
@@ -553,7 +588,8 @@ class USBserial(tk.Frame):
                 time.sleep(0.1)
                 self.command_ADS("INIT:ELOG")
                 self.streaming = True
-                self.window.data.startCaptureSession(self.sps)
+                self.window.data.startCaptureSession(
+                    self.sps, getattr(self, 'chan', 1))
                 self.window.data.initUI()
                 
             self.act1Button.config(state=tk.DISABLED)
@@ -565,6 +601,7 @@ class USBserial(tk.Frame):
                 time.sleep(0.1)
                 self.command_ADS("ABOR:ELOG")
                 self.streaming = False
+                self.stopBinarySaving()
                 self.window.data.stopTimer()
                 self.window.data.deinitUI()
                 self.resetBuf()
@@ -609,7 +646,9 @@ class USBserial(tk.Frame):
             for header, raw_samples in frames:
                 (self.length, self.sps, self.epochtime, self.gain,
                  self.channel, self.res16) = header
-                self.addSamples(raw_samples * (5000.0 / 2**23))
+                self.addSamples(
+                    raw_samples * (5000.0 / 2**23),
+                    header=header, raw_samples=raw_samples)
                 self.cnt += 1
             if frames:
                 self.updateStats()
@@ -633,12 +672,55 @@ class USBserial(tk.Frame):
             self.ofhandle = None
             self.parent.saveButton.config(text='start saving data')
         
-    def addSamples(self, f):
+    def addSamples(self, f, header=None, raw_samples=None):
         self.cbuf.append(f)
         if self.streaming:
             self.window.data.addCaptureSamples(f)
+        if self.binary_writer is not None and header is not None:
+            try:
+                self.binary_writer.write_frame(header, raw_samples)
+            except (OSError, ValueError) as error:
+                self.stopBinarySaving()
+                self.msg(f"Could not save binary data! {error}")
         if self.ofhandle is not None:
             self.ofhandle.write('{} {}\n'.format(dt.datetime.utcnow(),f))
+
+    def toggleBinarySaving(self):
+        if self.binary_writer is not None:
+            self.stopBinarySaving()
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.window, title="Save STM32-format recording",
+            defaultextension=".bin",
+            filetypes=[("Binary recordings", "*.bin")])
+        if not path:
+            self.window.data.save_raw_var.set(False)
+            return
+        if not path.lower().endswith('.bin'):
+            path += '.bin'
+        log_path = os.path.splitext(path)[0] + '.txt'
+        if (os.path.exists(path) or os.path.exists(log_path)) and not \
+                messagebox.askyesno(
+                    "Replace recording?",
+                    "The binary file or metadata sidecar already exists. "
+                    "Replace it?", parent=self.window):
+            self.window.data.save_raw_var.set(False)
+            return
+        try:
+            self.binary_writer = BinaryRecordingWriter(path)
+        except OSError as error:
+            self.window.data.save_raw_var.set(False)
+            self.msg(f"Could not open binary recording! {error}")
+            return
+        self.msg(f"Saving raw data to {os.path.basename(path)}")
+
+    def stopBinarySaving(self):
+        if self.binary_writer is not None:
+            self.binary_writer.close()
+            self.binary_writer = None
+        if hasattr(self.window, 'data') and hasattr(
+                self.window.data, 'save_raw_var'):
+            self.window.data.save_raw_var.set(False)
 
     def resetBuf(self, bufferSize=BUFFERSIZE):
         self.cbuf=collections.deque(maxlen=int(bufferSize)) #reinit circ buffer
@@ -732,8 +814,10 @@ class Data(tk.Frame):
         self.spectrogram_window = None
         self.spectrogram_fig = None
         self.spectrogram_ax = None
+        self.spectrogram_axes = []
         self.spectrogram_canvas = None
         self.spectrogram_colorbar = None
+        self.spectrogram_colorbars = []
         self._analysis_queue = queue.Queue()
         self._analysis_busy = False
         self._analysis_pending = collections.deque()
@@ -747,6 +831,7 @@ class Data(tk.Frame):
         self._histogram_stats = None
         self._histogram_stats_at = None
         self._save_timestamps = {}
+        self.channel_count = 1
 
     def initUI(self):
         self.frame = tk.Frame(master=self.window, height=600, width=1200, highlightbackground="gray", highlightthickness=1)
@@ -838,6 +923,12 @@ class Data(tk.Frame):
             variable=self.save_spectrogram_var,
             command=lambda: self.toggleSaving('spectrogram')).grid(
                 row=12, column=0, columnspan=2, sticky='w')
+        self.save_raw_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            self.options_frame, text="Save raw data (.bin)",
+            variable=self.save_raw_var,
+            command=self.window.usb.toggleBinarySaving).grid(
+                row=13, column=0, columnspan=2, sticky='w')
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.frame)
         self.canvas.get_tk_widget().grid(row=3, column=0, columnspan=9, sticky='nsew')
@@ -868,8 +959,10 @@ class Data(tk.Frame):
         self.spectrogram_window = None
         self.spectrogram_fig = None
         self.spectrogram_ax = None
+        self.spectrogram_axes = []
         self.spectrogram_canvas = None
         self.spectrogram_colorbar = None
+        self.spectrogram_colorbars = []
         self._analysis_pending.clear()
         self._save_after_spectrum = None
         self.secondary_view = None
@@ -897,7 +990,12 @@ class Data(tk.Frame):
             self.window.after_cancel(self.timer_id)
             self.timer_id = None
 
-    def startCaptureSession(self, sps):
+    def startCaptureSession(self, sps, channels=1):
+        try:
+            channels = int(channels)
+        except (TypeError, ValueError):
+            channels = 1
+        self.channel_count = channels if channels in (1, 2, 4) else 1
         self._session_generation += 1
         self._analysis_pending = collections.deque(
             request for request in self._analysis_pending
@@ -906,10 +1004,12 @@ class Data(tk.Frame):
             sps = float(sps)
         except (TypeError, ValueError):
             sps = 0
-        self._session_buffer = SessionSpectrogramBuffer(sps)
-        self._session_started_utc = self._session_buffer.started_utc
+        self._session_buffer = [
+            SessionSpectrogramBuffer(sps)
+            for _ in range(self.channel_count)]
+        self._session_started_utc = self._session_buffer[0].started_utc
         self._resetSessionRows()
-        self._session_frequencies = None
+        self._session_frequencies = [None] * self.channel_count
         self._session_active = True
         self._generation += 1
         self._analysis_pending.clear()
@@ -925,42 +1025,62 @@ class Data(tk.Frame):
     def addCaptureSamples(self, samples):
         if not self._session_active or self._session_buffer is None:
             return
+        samples = np.asarray(samples)
+        if samples.ndim == 1:
+            samples = samples.reshape(-1, 1)
+        if samples.shape[1] != self.channel_count:
+            self.channel_count = samples.shape[1]
+            self._session_buffer = [
+                SessionSpectrogramBuffer(self._session_buffer[0].sps,
+                                         self._session_started_utc)
+                for _ in range(self.channel_count)]
+            self._resetSessionRows()
+            self._session_frequencies = [None] * self.channel_count
+            self._rebuildPlotAxes()
+            if self.spectrogram_window is not None and \
+                    self.spectrogram_window.winfo_exists():
+                self._createSpectrogramAxes()
         try:
             actual_sps = float(self.window.usb.sps)
         except (TypeError, ValueError):
-            actual_sps = self._session_buffer.sps
-        if (actual_sps > 0 and actual_sps != self._session_buffer.sps and
-                self._session_buffer.completed_windows == 0 and
-                self._session_buffer.pending_count == 0):
-            self._session_buffer.reset(
-                actual_sps, self._session_started_utc)
-        for row_number, window_samples in self._session_buffer.add_samples(samples):
-            try:
-                cutoff = self._activeFilterCutoff(actual_sps)
-            except ValueError as error:
-                if hasattr(self, 'filter_status'):
-                    self.filter_status.config(
-                        text=str(error), foreground='red')
-                continue
-            request = (
-                'session-row', row_number, window_samples,
-                self._session_buffer.sps, self._session_generation,
-                cutoff, False)
-            self._queueAnalysis(request, preserve=True)
+            actual_sps = self._session_buffer[0].sps
+        for channel, buffer in enumerate(self._session_buffer):
+            if (actual_sps > 0 and actual_sps != buffer.sps and
+                    buffer.completed_windows == 0 and
+                    buffer.pending_count == 0):
+                buffer.reset(actual_sps, self._session_started_utc)
+            for row_number, window_samples in buffer.add_samples(
+                    samples[:, channel]):
+                try:
+                    cutoff = self._activeFilterCutoff(actual_sps)
+                except ValueError as error:
+                    if hasattr(self, 'filter_status'):
+                        self.filter_status.config(
+                            text=str(error), foreground='red')
+                    continue
+                request = (
+                    'session-row', row_number, window_samples,
+                    buffer.sps, self._session_generation,
+                    cutoff, False, channel)
+                self._queueAnalysis(request, preserve=True)
 
     def endCaptureSession(self):
         self._session_generation += 1
         self._session_active = False
         self._session_buffer = None
         if self._session_rows is not None:
-            self._session_rows.close()
+            for rows in self._session_rows:
+                rows.close()
             self._session_rows = None
         self._session_frequencies = None
 
     def _resetSessionRows(self):
         if self._session_rows is not None:
-            self._session_rows.close()
-        self._session_rows = SessionSpectrogramRows()
+            for rows in self._session_rows:
+                rows.close()
+        self._session_rows = [
+            SessionSpectrogramRows()
+            for _ in range(getattr(self, 'channel_count', 1))]
 
     def _plotUpdateRate(self):
         if (hasattr(self, 'lowpass_var') and self.lowpass_var.get()):
@@ -1016,18 +1136,23 @@ class Data(tk.Frame):
                     sps, self.lowpass_cutoff_var.get())
             except ValueError as error:
                 self.filter_status.config(text=str(error), foreground='red')
-                self.line1.set_data([], [])
+                for line in self.lines:
+                    line.set_data([], [])
                 self.canvas.draw_idle()
                 self.timer_id = self.window.after(
                     self._plotUpdateRate(), self.updatePlot)
                 return
             self.filter_status.config(
                 text="Elliptic LPF active", foreground='green')
-        x, y = build_rolling_trace(
-            self.window.usb.cbuf, sps, duration, filter_sos=filter_sos)
-        self.line1.set_data(x, y)
+        traces = [
+            build_rolling_trace(
+                self.window.usb.cbuf, sps, duration,
+                filter_sos=filter_sos, channel=channel)
+            for channel in range(self.channel_count)]
+        for line, (x, y) in zip(self.lines, traces):
+            line.set_data(x, y)
         self.ax.set_xlim(-duration, 0)
-        if self.autoscaley.get() and y.size:
+        if self.autoscaley.get() and any(y.size for _, y in traces):
             self.ax.relim()
             self.ax.autoscale_view(scalex=False, scaley=True)
         if self.secondary_view == 'spectrum':
@@ -1046,8 +1171,9 @@ class Data(tk.Frame):
             sps = float(self.window.usb.sps)
         except (TypeError, ValueError):
             sps = 0
-        self.startCaptureSession(sps)
-        self.line1.set_data([], [])
+        self.startCaptureSession(sps, self.channel_count)
+        for line in self.lines:
+            line.set_data([], [])
         if self.spectrum_ax is not None:
             self.spectrum_ax.clear()
             if self.secondary_view == 'spectrum':
@@ -1070,10 +1196,18 @@ class Data(tk.Frame):
         else:
             self.ax = self.fig.add_subplot(111)
             self.spectrum_ax = None
-        self.line1, = self.ax.plot([], [], '.', color=TRACE_COLOR, markersize=2)
+        self.lines = []
+        for channel in range(self.channel_count):
+            line, = self.ax.plot(
+                [], [], '.', color=CHANNEL_COLORS[channel],
+                markersize=2, label=CHANNEL_NAMES[channel])
+            self.lines.append(line)
+        self.line1 = self.lines[0]
         self.ax.set_xlabel("Time (s)")
         self.ax.set_ylabel("Voltage (mV)")
         self.ax.grid(True, which='major', linestyle='-', linewidth=0.6, alpha=0.7)
+        if self.channel_count > 1:
+            self.ax.legend(loc='best')
         if self.spectrum_ax is not None:
             if self.secondary_view == 'spectrum':
                 self._styleSpectrumAxes()
@@ -1114,21 +1248,33 @@ class Data(tk.Frame):
         return 1 + int(self.secondary_view is not None)
 
     def _applyHistogram(self, data, duration):
-        counts, edges, stats = data
         if self.spectrum_ax is None or self.secondary_view != 'histogram':
             return
-        if stats is not None:
-            self._histogram_stats = stats
+        channel_data = data if isinstance(data, list) else [data]
+        if len(channel_data) == 1 and channel_data[0][2] is not None:
+            self._histogram_stats = channel_data[0][2]
             self._histogram_stats_at = time.monotonic()
         self.spectrum_ax.clear()
-        self.spectrum_ax.stairs(
-            counts, edges, fill=True, color=TRACE_COLOR, alpha=0.75)
-        if self._histogram_stats is not None:
+        for channel, (counts, edges, stats) in enumerate(channel_data):
+            label = (CHANNEL_NAMES[channel]
+                     if len(channel_data) > 1 else None)
+            self.spectrum_ax.stairs(
+                counts, edges, fill=True, color=CHANNEL_COLORS[channel],
+                alpha=0.35 if len(channel_data) > 1 else 0.75,
+                label=label)
+            if stats is not None:
+                mean, standard_deviation = stats
+                self.spectrum_ax.axvline(
+                    mean, color=CHANNEL_COLORS[channel], linestyle='--',
+                    linewidth=1)
+        if len(channel_data) == 1 and self._histogram_stats is not None:
             mean, standard_deviation = self._histogram_stats
             self.spectrum_ax.plot(
                 [], [], color=TRACE_COLOR,
                 label=(f"mu = {mean:.4g} mV\n"
                        f"sigma = {standard_deviation:.4g} mV"))
+            self.spectrum_ax.legend(loc='best')
+        elif len(channel_data) > 1:
             self.spectrum_ax.legend(loc='best')
         self.spectrum_ax.set_xlabel("Voltage (mV)")
         self.spectrum_ax.set_ylabel("Count")
@@ -1150,7 +1296,8 @@ class Data(tk.Frame):
             return
         if sps <= 0:
             return
-        samples = latest_samples(self.window.usb.cbuf, sps, duration)
+        samples = latest_samples(
+            self.window.usb.cbuf, sps, duration, channel=None)
         if samples.size < 3:
             if for_save:
                 self._save_after_spectrum = None
@@ -1169,31 +1316,44 @@ class Data(tk.Frame):
                 self._save_timestamps.get(
                     'spectrum', dt.datetime.now(dt.timezone.utc)))
         request = (
-            kind, duration, samples, sps, self._generation, cutoff, stats_due)
+            kind, duration, samples, sps, self._generation, cutoff, stats_due,
+            None)
         self._queueAnalysis(request, preserve=for_save)
 
     def _startAnalysis(self, request):
-        kind, duration, samples, sps, generation, cutoff, stats_due = request
+        (kind, duration, samples, sps, generation, cutoff,
+         stats_due) = request[:7]
+        channel = request[7] if len(request) > 7 else None
         self._analysis_busy = True
         worker = threading.Thread(
             target=self._calculateAnalysis,
-            args=(kind, duration, samples, sps, generation, cutoff, stats_due),
+            args=(kind, duration, samples, sps, generation, cutoff, stats_due,
+                  channel),
             daemon=True)
         worker.start()
         self._scheduleAnalysisPoll()
 
     def _calculateAnalysis(self, kind, duration, samples, sps, generation,
-                           cutoff=None, stats_due=False):
+                           cutoff=None, stats_due=False, channel=None):
         try:
             if cutoff is not None:
                 samples = apply_lowpass_filter(samples, sps, cutoff)
             if kind == 'spectrum':
-                result = calculate_spectrum(samples, sps)
+                result = (
+                    [calculate_spectrum(samples[:, index], sps)
+                     for index in range(samples.shape[1])]
+                    if samples.ndim == 2 else
+                    calculate_spectrum(samples, sps))
             elif kind == 'histogram':
-                counts, edges = calculate_histogram(samples)
-                stats = ((float(np.mean(samples)),
-                          float(np.std(samples))) if stats_due else None)
-                result = counts, edges, stats
+                channel_samples = (
+                    [samples[:, index] for index in range(samples.shape[1])]
+                    if samples.ndim == 2 else [samples])
+                result = []
+                for values in channel_samples:
+                    counts, edges = calculate_histogram(values)
+                    stats = ((float(np.mean(values)),
+                              float(np.std(values))) if stats_due else None)
+                    result.append((counts, edges, stats))
             elif kind == 'session-row':
                 result = calculate_session_spectrum(samples, sps)
             elif kind == 'timeseries':
@@ -1201,10 +1361,10 @@ class Data(tk.Frame):
             else:
                 result = calculate_spectrogram(samples, sps)
             self._analysis_queue.put(
-                (kind, duration, sps, generation, result, None))
+                (kind, duration, sps, generation, result, None, channel))
         except Exception as error:
             self._analysis_queue.put(
-                (kind, duration, sps, generation, None, error))
+                (kind, duration, sps, generation, None, error, channel))
 
     def _scheduleAnalysisPoll(self):
         if (self._analysis_poll_id is None and hasattr(self, 'frame') and
@@ -1221,7 +1381,7 @@ class Data(tk.Frame):
             return
 
         self._analysis_busy = False
-        kind, duration, sps, generation, data, error = result
+        kind, duration, sps, generation, data, error, channel = result
         is_current = (
             generation == self._session_generation if kind == 'session-row'
             else generation == self._generation)
@@ -1235,7 +1395,7 @@ class Data(tk.Frame):
             elif kind == 'histogram':
                 self._applyHistogram(data, duration)
             elif kind == 'session-row':
-                self._applySessionRow(data, sps, duration)
+                self._applySessionRow(data, sps, duration, channel or 0)
 
         if self._analysis_pending:
             pending = self._analysis_pending.popleft()
@@ -1244,18 +1404,26 @@ class Data(tk.Frame):
             self._scheduleAnalysisPoll()
 
     def _applySpectrum(self, data, sps, duration):
-        frequencies, magnitude = data
-        self._latest_spectrum = (frequencies, magnitude, sps, duration)
+        spectra = data if isinstance(data, list) else [data]
+        self._latest_spectrum = (spectra, sps, duration)
         if self.spectrum_ax is not None and self.secondary_view == 'spectrum':
             self.spectrum_ax.clear()
-            self.spectrum_ax.plot(
-                frequencies, magnitude, color=TRACE_COLOR, linewidth=1)
+            max_magnitude = -120
+            for channel, (frequencies, magnitude) in enumerate(spectra):
+                self.spectrum_ax.plot(
+                    frequencies, magnitude,
+                    color=CHANNEL_COLORS[channel], linewidth=1,
+                    label=(CHANNEL_NAMES[channel] if len(spectra) > 1
+                           else None))
+                max_magnitude = max(max_magnitude, float(np.max(magnitude)))
+            if len(spectra) > 1:
+                self.spectrum_ax.legend(loc='best')
             self._styleSpectrumAxes()
             self.spectrum_ax.set_title(
                 f"Amplitude spectrum, latest {duration}s")
             self.spectrum_ax.set_xlim(0, sps / 2)
             self.spectrum_ax.set_ylim(
-                -120, max(0, float(np.max(magnitude)) + 5))
+                -120, max(0, max_magnitude + 5))
             self.canvas.draw_idle()
         if self._save_after_spectrum is not None:
             timestamp = self._save_after_spectrum
@@ -1332,13 +1500,22 @@ class Data(tk.Frame):
         except ValueError as error:
             self.filter_status.config(text=str(error), foreground='red')
             return
-        x, y = build_rolling_trace(
-            self.window.usb.cbuf, sps, duration, filter_sos=filter_sos)
-        if y.size == 0:
+        traces = [
+            build_rolling_trace(
+                self.window.usb.cbuf, sps, duration,
+                filter_sos=filter_sos, channel=channel)
+            for channel in range(self.channel_count)]
+        if not any(y.size for _, y in traces):
             return
         figure = Figure(figsize=(10, 5))
         axes = figure.add_subplot(111)
-        axes.plot(x, y, '.', color=TRACE_COLOR, markersize=2)
+        for channel, (x, y) in enumerate(traces):
+            axes.plot(
+                x, y, '.', color=CHANNEL_COLORS[channel], markersize=2,
+                label=(CHANNEL_NAMES[channel]
+                       if self.channel_count > 1 else None))
+        if self.channel_count > 1:
+            axes.legend(loc='best')
         axes.set_xlim(-duration, 0)
         axes.set_xlabel("Time (s)")
         axes.set_ylabel("Voltage (mV)")
@@ -1360,15 +1537,23 @@ class Data(tk.Frame):
     def _saveSpectrumPng(self, timestamp=None):
         if not hasattr(self, '_latest_spectrum'):
             return
-        frequencies, magnitude, sps, duration = self._latest_spectrum
+        spectra, sps, duration = self._latest_spectrum
         figure = self.spectrum_export_fig
         axes = figure.add_subplot(111)
-        axes.plot(frequencies, magnitude, color=TRACE_COLOR, linewidth=1)
+        max_magnitude = -120
+        for channel, (frequencies, magnitude) in enumerate(spectra):
+            axes.plot(
+                frequencies, magnitude, color=CHANNEL_COLORS[channel],
+                linewidth=1,
+                label=(CHANNEL_NAMES[channel] if len(spectra) > 1 else None))
+            max_magnitude = max(max_magnitude, float(np.max(magnitude)))
+        if len(spectra) > 1:
+            axes.legend(loc='best')
         axes.set_title(f"Amplitude spectrum, latest {duration}s")
         axes.set_xlabel("Frequency (Hz)")
         axes.set_ylabel("Magnitude (dB)")
         axes.set_xlim(0, sps / 2)
-        axes.set_ylim(-120, max(0, float(np.max(magnitude)) + 5))
+        axes.set_ylim(-120, max(0, max_magnitude + 5))
         axes.grid(True, which='both', linestyle='--', linewidth=0.5)
         timestamp = timestamp or dt.datetime.now(dt.timezone.utc)
         filename = timestamp.strftime(
@@ -1385,7 +1570,7 @@ class Data(tk.Frame):
             self.spectrogram_window = tk.Toplevel(self.window)
             self.spectrogram_window.title("Live spectrogram")
             self.spectrogram_fig = Figure(figsize=(9, 5))
-            self.spectrogram_ax = self.spectrogram_fig.add_subplot(111)
+            self._createSpectrogramAxes()
             self.spectrogram_canvas = FigureCanvasTkAgg(
                 self.spectrogram_fig, master=self.spectrogram_window)
             self.spectrogram_canvas.get_tk_widget().pack(
@@ -1394,6 +1579,16 @@ class Data(tk.Frame):
                 "WM_DELETE_WINDOW", self._hideSpectrogramWindow)
         self.spectrogram_var.set(True)
         self._renderSessionSpectrogram()
+
+    def _createSpectrogramAxes(self):
+        self.spectrogram_fig.clear()
+        self.spectrogram_axes = [
+            self.spectrogram_fig.add_subplot(
+                self.channel_count, 1, channel + 1)
+            for channel in range(self.channel_count)]
+        self.spectrogram_ax = self.spectrogram_axes[0]
+        self.spectrogram_colorbars = [None] * self.channel_count
+        self.spectrogram_colorbar = None
 
     def toggleSpectrogramWindow(self):
         if self.spectrogram_var.get():
@@ -1406,27 +1601,31 @@ class Data(tk.Frame):
             self.spectrogram_window.withdraw()
         self.spectrogram_var.set(False)
 
-    def _applySessionRow(self, data, sps, row_number):
+    def _applySessionRow(self, data, sps, row_number, channel=0):
         frequencies, row = data
         if row.size == 0:
             return
-        if self._session_frequencies is None:
-            self._session_frequencies = frequencies
-        elif frequencies.shape != self._session_frequencies.shape or not np.allclose(
-                frequencies, self._session_frequencies):
+        if self._session_frequencies[channel] is None:
+            self._session_frequencies[channel] = frequencies
+        elif frequencies.shape != self._session_frequencies[channel].shape or not np.allclose(
+                frequencies, self._session_frequencies[channel]):
             row = np.interp(
-                self._session_frequencies, frequencies, row,
+                self._session_frequencies[channel], frequencies, row,
                 left=np.nan, right=np.nan)
-            frequencies = self._session_frequencies
-        self._session_rows.append(row)
+            frequencies = self._session_frequencies[channel]
+        self._session_rows[channel].append(row)
         self._renderSessionSpectrogram()
 
     def _clearSpectrogramPlot(self):
-        if self.spectrogram_colorbar is not None:
-            self.spectrogram_colorbar.remove()
-            self.spectrogram_colorbar = None
+        for colorbar in getattr(self, 'spectrogram_colorbars', []):
+            if colorbar is not None:
+                colorbar.remove()
+        self.spectrogram_colorbars = [
+            None] * len(getattr(self, 'spectrogram_axes', []))
+        self.spectrogram_colorbar = None
         if self.spectrogram_ax is not None:
-            self.spectrogram_ax.clear()
+            for axes in self.spectrogram_axes:
+                axes.clear()
             self.spectrogram_canvas.draw_idle()
 
     def _renderSessionSpectrogram(self):
@@ -1435,65 +1634,74 @@ class Data(tk.Frame):
             return
         self._clearSpectrogramPlot()
         started = self._session_started_utc
-        self.spectrogram_ax.set_title(
-            f"Amplitude spectrogram {started.strftime('%Y-%m-%d')}")
         total_seconds = (
             SPECTROGRAM_WINDOW_SECONDS +
-            max(0, len(self._session_rows) - 1) *
+            max(0, len(self._session_rows[0]) - 1) *
             SPECTROGRAM_HOP_SECONDS)
-        self.spectrogram_ax.set_xlabel(
-            f"Total length: {format_elapsed(total_seconds)}")
-        self.spectrogram_ax.set_ylabel("Frequency (Hz)")
-        self.spectrogram_ax.text(
-            0.01, 0.99, f"UT {started.strftime('%H:%M')}",
-            transform=self.spectrogram_ax.transAxes,
-            ha='left', va='top', color='white',
-            bbox=dict(facecolor='black', alpha=0.55, edgecolor='none'))
-        if not len(self._session_rows):
-            self.spectrogram_ax.text(
-                0.5, 0.5,
-                f"Waiting for {SPECTROGRAM_WINDOW_SECONDS} s of data",
-                transform=self.spectrogram_ax.transAxes,
-                ha='center', va='center')
-            self.spectrogram_canvas.draw_idle()
-            return
-        rows = self._session_rows.plot_rows()
-        max_frequency = self._session_frequencies[-1]
-        self._session_image = self.spectrogram_ax.imshow(
-            rows.T, origin='lower', aspect='auto', interpolation='nearest',
-            extent=(0, total_seconds, 0, max_frequency),
-            cmap=SPECTROGRAM_CMAP)
-        self.spectrogram_ax.set_xlim(0, total_seconds)
-        self.spectrogram_colorbar = self.spectrogram_fig.colorbar(
-            self._session_image, ax=self.spectrogram_ax,
-            label="Magnitude (dB)")
+        for channel, axes in enumerate(self.spectrogram_axes):
+            axes.set_title(
+                f"Channel {CHANNEL_NAMES[channel]} spectrogram "
+                f"{started.strftime('%Y-%m-%d')}")
+            axes.set_xlabel(f"Total length: {format_elapsed(total_seconds)}")
+            axes.set_ylabel("Frequency (Hz)")
+            axes.text(
+                0.01, 0.99, f"UT {started.strftime('%H:%M')}",
+                transform=axes.transAxes, ha='left', va='top', color='white',
+                bbox=dict(facecolor='black', alpha=0.55, edgecolor='none'))
+            if not len(self._session_rows[channel]):
+                axes.text(
+                    0.5, 0.5,
+                    f"Waiting for {SPECTROGRAM_WINDOW_SECONDS} s of data",
+                    transform=axes.transAxes, ha='center', va='center')
+                continue
+            rows = self._session_rows[channel].plot_rows()
+            max_frequency = self._session_frequencies[channel][-1]
+            image = axes.imshow(
+                rows.T, origin='lower', aspect='auto',
+                interpolation='nearest',
+                extent=(0, total_seconds, 0, max_frequency),
+                cmap=SPECTROGRAM_CMAP)
+            axes.set_xlim(0, total_seconds)
+            self.spectrogram_colorbars[channel] = (
+                self.spectrogram_fig.colorbar(
+                    image, ax=axes, label="Magnitude (dB)"))
+        self.spectrogram_colorbar = self.spectrogram_colorbars[0]
         self.spectrogram_canvas.draw_idle()
 
     def saveSpectrogramPng(self):
-        if (self._session_rows is None or not len(self._session_rows) or
+        if (self._session_rows is None or
+                not any(len(rows) for rows in self._session_rows) or
                 self._session_buffer is None):
             return
-        figure = Figure(figsize=(10, 5))
-        axes = figure.add_subplot(111)
-        rows = self._session_rows.plot_rows()
+        figure = Figure(figsize=(10, 4 * self.channel_count))
+        axes_list = [
+            figure.add_subplot(self.channel_count, 1, channel + 1)
+            for channel in range(self.channel_count)]
         total_seconds = (
             SPECTROGRAM_WINDOW_SECONDS +
-            max(0, len(self._session_rows) - 1) *
+            max(0, len(self._session_rows[0]) - 1) *
             SPECTROGRAM_HOP_SECONDS)
-        image = axes.imshow(
-            rows.T, origin='lower', aspect='auto', interpolation='nearest',
-            extent=(0, total_seconds, 0, self._session_frequencies[-1]),
-            cmap=SPECTROGRAM_CMAP)
-        axes.set_title(
-            f"Amplitude spectrogram {self._session_started_utc.strftime('%Y-%m-%d')}")
-        axes.set_xlabel(
-            f"Total length: {format_elapsed(total_seconds)}")
-        axes.set_ylabel("Frequency (Hz)")
-        axes.text(
-            0.01, 0.99, f"UT {self._session_started_utc.strftime('%H:%M')}",
-            transform=axes.transAxes, ha='left', va='top', color='white',
-            bbox=dict(facecolor='black', alpha=0.55, edgecolor='none'))
-        figure.colorbar(image, ax=axes, label="Magnitude (dB)")
+        for channel, axes in enumerate(axes_list):
+            axes.set_title(
+                f"Channel {CHANNEL_NAMES[channel]} amplitude spectrogram "
+                f"{self._session_started_utc.strftime('%Y-%m-%d')}")
+            axes.set_xlabel(f"Total length: {format_elapsed(total_seconds)}")
+            axes.set_ylabel("Frequency (Hz)")
+            if not len(self._session_rows[channel]):
+                continue
+            rows = self._session_rows[channel].plot_rows()
+            image = axes.imshow(
+                rows.T, origin='lower', aspect='auto',
+                interpolation='nearest',
+                extent=(0, total_seconds,
+                       0, self._session_frequencies[channel][-1]),
+                cmap=SPECTROGRAM_CMAP)
+            axes.text(
+                0.01, 0.99,
+                f"UT {self._session_started_utc.strftime('%H:%M')}",
+                transform=axes.transAxes, ha='left', va='top', color='white',
+                bbox=dict(facecolor='black', alpha=0.55, edgecolor='none'))
+            figure.colorbar(image, ax=axes, label="Magnitude (dB)")
         filename = dt.datetime.now(dt.timezone.utc).strftime(
             "spectrogram_%Y%m%d_%H%M%S_UTC.png")
         self._saveFigure(figure, filename)
