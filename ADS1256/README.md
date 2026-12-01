@@ -19,21 +19,21 @@ The live data path is:
 2. `timerCallBack()` runs on Tk's main thread and polls every 20 ms using
    `window.after()`. Incoming bytes are accumulated in a persistent receive
    buffer; a frame is parsed only after its complete 12-byte header and
-   `length * 4` payload are available.
-3. The header fields, as named in the code, are `length` (uint16 sample
-   count), `sps` (uint16 sample rate), `epochtime` (uint32), `gain` (uint8),
-   `channel` (uint8), and `res16` (uint16 reserved field). The payload is
-   interpreted as `length` signed 32-bit integers and converted to
-   millivolts with `raw / 2**23 * 5000`.
+   `length * channels * 4` payload are available.
+3. The header contains `length` (uint16 samples per channel), `sps` (uint16
+   sample rate), `epochtime` (uint32), `gain` (uint8), `channels` (uint8),
+   and two reserved bytes. The payload is `length * channels` signed 32-bit
+   integers in sample-major interleaved order (X0, Y0, X1, Y1, ...), converted
+   to millivolts with `raw / 2**23 * 5000`.
 4. `addSamples()` appends each converted payload array to `cbuf`, a deque
    whose maximum length is `BUFFERSIZE` (`50 * 60`). That limit counts
    appended arrays/packets, not individual samples.
 5. `Data.initTimer()` schedules `Data.updatePlot()` every 500 ms on Tk's main
-   thread. The plot uses the selected trailing time window and the reported
-   sample rate, and caps the displayed trace at 5,000 points. This display
-   sampling does not discard or downsample the received sample arrays kept in
-   `cbuf`. The timestamp and metadata fields in each packet are not used by
-   this live plot.
+   thread. Up to four channels (X, Y, Z, A) share the time-series and
+   amplitude-spectrum axes, each with a distinct color and legend entry.
+   Spectrograms use a separate subplot and analysis buffer per channel. The
+   displayed time-series trace is capped at 5,000 points without downsampling
+   the received arrays retained in `cbuf`.
 
 Relevant functions in `main.py`: `USBserial.openSerial`,
 `USBserial.timerCallBack`, `USBserial.addSamples`, `USBserial.resetBuf`,
@@ -99,7 +99,14 @@ include a numeric suffix if a timestamped file already exists.
 hour. The first enabled save option prompts for an output directory, which is
 reused by the other save options.
 
-The spectrogram is a separate window. It starts at the beginning of each
+The **Save raw data (.bin)** control writes incoming USB frames in the same
+12-byte-header/interleaved-int32 format as the device and creates a
+same-basename `.txt` sidecar with start date/time, epoch, sample rate, channel
+count, and per-channel gain. Its start time applies the firmware's 27-second
+epoch correction, consistent with the bundled sample recording.
+
+The spectrogram is a separate window with an independent subplot per channel.
+It starts at the beginning of each
 USB capture session (UTC). It waits for the first 20 seconds of samples, then
 adds a spectral row every 10 seconds using overlapping 20-second Hann-window
 FFTs (0.05 Hz bin spacing before display reduction), providing 20x finer
@@ -121,16 +128,17 @@ rate; invalid values are reported in the options panel and suppress the
 filtered trace rather than silently displaying unfiltered data. Filtered
 time-series redraws run once per second. Histogram mean (`mu`) and standard
 deviation (`sigma`) are computed on the initial histogram and then at most
-once every five seconds. Time series, spectrum, and histogram use the same
-red channel color. Empty-buffer status polling does not overwrite the
+once every five seconds. Time-series and spectrum channels use red, blue,
+green, and magenta for X, Y, Z, and A respectively. Empty-buffer status polling does not overwrite the
 sample-rate selector; the reported rate is read from settings or sample
 frames. SciPy is required by the live client for the elliptic filter feature.
 
 ## Offline binary analysis (`binPlotter.py`)
 
 Run `binPlotter.py` to load a `.bin` recording, optionally load a same-basename
-`.txt` log, inspect block timing, and plot a selected time range. It expects
-the same 12-byte `'<HHIBBH'` header followed by `length` int32 values.
+`.txt` log, inspect block timing, and plot a selected time range. Its current
+reader still expects a single-channel 12-byte `'<HHIBBH'` header followed by
+`length` int32 values; multichannel recordings are handled by the live client.
 `BinPlotterApp.read_blocks_thread()` builds time and value arrays, checks
 timestamp drift, and writes `_times.dat`, `_values.dat`, and a `.npz` metadata
 file. `plot_data()` supports time-series plotting and, for a selected span,
