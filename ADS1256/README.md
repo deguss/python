@@ -31,6 +31,8 @@ The live data path is:
 5. `Data.initTimer()` schedules `Data.updatePlot()` every 500 ms on Tk's main
    thread. Up to four channels (X, Y, Z, A) share the time-series and
    amplitude-spectrum axes, each with a distinct color and legend entry.
+   Plot legends are pinned to the upper-left corner rather than automatically
+   relocating to avoid plotted data.
    Spectrograms use a separate subplot and analysis buffer per channel. The
    displayed time-series trace is capped at 5,000 points without downsampling
    the received arrays retained in `cbuf`.
@@ -50,8 +52,10 @@ the Python code adds no newline or other terminator. The GUI sends:
 | --- | --- |
 | `CONF:CHAN?` | `get_command()` query; returned bytes are converted to `int`. |
 | `CONF:SPS?` | `get_command()` query; returned bytes are converted to `int`. |
+| `CONF:RANGE?` | `get_command()` query; returns the differential full-scale range in mV. |
 | `CONF:CHAN <n>` | `set_command()` writes the selected channel value (`1`, `2`, or `4`). |
 | `CONF:SPS <n>` | `set_command()` writes the selected numeric sample-rate key. |
+| `CONF:RANGE <mV>` | `set_command()` writes `5000`, `2500`, `1250`, `625`, `312`, `156`, or `78`. |
 | `INIT:DLOG` | `update("start")`, when the internal SD-card checkbox is selected. |
 | `INIT:ELOG` | `update("start")`, when the computer-via-USB checkbox is selected. |
 | `ABOR:DLOG` | `update("stop")`, when the internal SD-card checkbox is selected. |
@@ -60,14 +64,20 @@ the Python code adds no newline or other terminator. The GUI sends:
 
 The **Start recording** button is enabled only while the serial port is open
 and at least one recording destination (internal SD card or USB) is selected.
+The settings **set** button calls `USBserial.set_command()`, which sends
+`CONF:CHAN <n>`, `CONF:SPS <n>`, and the selected `CONF:RANGE <mV>` to firmware.
+The voltage-range selector represents ±mV differential full scale; its values
+map to PGA gains 1, 2, 4, 8, 16, 32, and 64 respectively. Python does not
+directly configure the ADS1256 multiplexer; channel sequencing and MUX
+register writes must happen in firmware. This client code does not identify
+which firmware function performs those register writes.
 
 For queries, `query_ADS()` writes the query and waits 100 ms for a reply. It
 does not clear pending input and refuses to query while USB recording is
 active or when sample bytes are already pending, because the protocol does
 not distinguish query replies from binary sample data. The Python code does
 not define the response framing, validate the response, or establish that
-100 ms is sufficient. Command names and their UI labels show intended use,
-but firmware behavior cannot be confirmed from this Python-only folder.
+100 ms is sufficient.
 
 The displayed sample-rate labels are mapped in `USBserial.initUI()`:
 `2` is shown as `2.5Hz`, `5` as `5Hz`, `10` as `10Hz`, `15` as `15Hz`,

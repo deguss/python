@@ -24,6 +24,15 @@ MAX_DISPLAY_POINTS = 5000
 TRACE_COLOR = 'red'
 CHANNEL_NAMES = ('X', 'Y', 'Z', 'A')
 CHANNEL_COLORS = ('red', 'blue', 'green', 'magenta')
+VOLTAGE_RANGE_MAP = {
+    5000: "±5000 mV (PGA 1)",
+    2500: "±2500 mV (PGA 2)",
+    1250: "±1250 mV (PGA 4)",
+    625: "±625 mV (PGA 8)",
+    312: "±312 mV (PGA 16)",
+    156: "±156 mV (PGA 32)",
+    78: "±78 mV (PGA 64)",
+}
 MAX_SPECTROGRAM_BINS = 512
 MAX_SPECTROGRAM_DISPLAY_ROWS = 2000
 SPECTROGRAM_WINDOW_SECONDS = 20
@@ -446,8 +455,9 @@ class USBserial(tk.Frame):
             2: "2",
             4: "4"
         }
+        self.range_map = VOLTAGE_RANGE_MAP
         self.frame = tk.LabelFrame(
-            master=self.window, text="Configuration", height=250, width=250,
+            master=self.window, text="Configuration", height=300, width=250,
             padx=8, pady=6)
         self.frame.grid(row=0, column=0, padx=10, pady=10, sticky='new')
         self.frame.grid_propagate(0)  
@@ -468,34 +478,40 @@ class USBserial(tk.Frame):
         self.label3.grid(row=7, column=0, sticky='E')
         self.spsbox = ttk.Combobox(self.frame, values=list(self.frequency_map.values()), width=7)
         self.spsbox.current(2)
-        self.spsbox.grid(row=7, column=1, sticky='W')            
+        self.spsbox.grid(row=7, column=1, sticky='W')
+
+        self.range_label = tk.Label(self.frame, text="voltage range:")
+        self.range_label.grid(row=8, column=0, sticky='E')
+        self.rangebox = ttk.Combobox(self.frame, values=list(self.range_map.values()), width=15,state='readonly')
+        self.rangebox.set(self.range_map[5000])
+        self.rangebox.grid(row=8, column=1, sticky='W')
 
         self.check1var = tk.IntVar()
         self.check1Button = tk.Checkbutton(
             self.frame, variable=self.check1var,
             text="record to internal SD-card [DLOG]",
             command=self._updateStartButtonState)
-        self.check1Button.grid(row=8, columnspan=2, sticky='W', padx=10, pady=0)
+        self.check1Button.grid(row=9, columnspan=2, sticky='W', padx=10, pady=0)
         self.check2var = tk.IntVar()
         self.check2Button = tk.Checkbutton(
             self.frame, variable=self.check2var,
             text="record to computer via USB [ELOG]",
             command=self._updateStartButtonState)
-        self.check2Button.grid(row=9, columnspan=2, sticky='W', padx=10, pady=0)
+        self.check2Button.grid(row=10, columnspan=2, sticky='W', padx=10, pady=0)
 
         self.label3 = tk.Label(self.frame, text="settings")
-        self.label3.grid(row=11, column=0, sticky='E')
+        self.label3.grid(row=12, column=0, sticky='E')
         self.act3Button = tk.Button(self.frame, text="get", command= lambda: self.get_command())
-        self.act3Button.grid(row=11, column=1, sticky='W', padx=10, pady=5)
+        self.act3Button.grid(row=12, column=1, sticky='W', padx=10, pady=5)
         self.act4Button = tk.Button(self.frame, text="set", command= lambda: self.set_command())
-        self.act4Button.grid(row=11, column=1, sticky='N', padx=10, pady=5)
+        self.act4Button.grid(row=12, column=1, sticky='N', padx=10, pady=5)
         self.act5Button = tk.Button(self.frame, text="*RST", command= lambda: (self.command_ADS("*RST"), self.serClose()))
-        self.act5Button.grid(row=11, column=1, sticky='E', padx=10, pady=5)        
+        self.act5Button.grid(row=12, column=1, sticky='E', padx=10, pady=5)
 
         self.label4 = tk.Label(self.frame, text="received values: ")
-        self.label4.grid(row=10, column=0, sticky='E')
+        self.label4.grid(row=11, column=0, sticky='E')
         self.l4 = tk.Label(self.frame, text="    ", font=("Arial", 12))
-        self.l4.grid(row=10, column=1, sticky='W')
+        self.l4.grid(row=11, column=1, sticky='W')
 
         self.act1Button = tk.Button(self.frame, text="start recording", command= lambda: self.update("start"), state=tk.DISABLED)
         self.act1Button.grid(row=14, column=0, sticky='E', padx=10, pady=5)
@@ -542,6 +558,13 @@ class USBserial(tk.Frame):
         channel_selected_value = self.channelbox.get()            
         channel_index = self.channelbox['values'].index(channel_selected_value)  # Find the index of the selected value
         channel_value = list(self.channel_map.values())[channel_index]        
+        selected_range = self.rangebox.get()
+        range_value = next(
+            (value for value, label in self.range_map.items()
+             if label == selected_range), None)
+        if range_value is None:
+            raise ValueError(f"Unsupported voltage range: {selected_range}")
+
         print("sending command ", f'CONF:CHAN {channel_value}')
         self.command_ADS(f'CONF:CHAN {channel_value}')
             
@@ -555,18 +578,28 @@ class USBserial(tk.Frame):
         time.sleep(0.1)
         self.command_ADS(f'CONF:SPS {key_at_index}')
         self.sps = key_at_index
+
+        print("sending command ", f'CONF:RANGE {range_value}')
+        time.sleep(0.1)
+        self.command_ADS(f'CONF:RANGE {range_value}')
+        self.range_mv = range_value
             
 
     def get_command(self):
         try:
             chan = int(self.query_ADS("CONF:CHAN?"))
             sps = int(self.query_ADS("CONF:SPS?"))
+            range_mv = int(self.query_ADS("CONF:RANGE?"))
         except (ValueError, RuntimeError) as e:
             self.msg(f"Could not query settings! {e}")
+            return
+        if range_mv not in self.range_map:
+            self.msg(f"Could not query settings! Unsupported range: {range_mv} mV")
             return
 
         self.chan = chan
         self.sps = sps
+        self.range_mv = range_mv
         print(f'channel number {self.chan} determined.')
         print(f'sample rate {self.sps} determined.')
 
@@ -574,6 +607,7 @@ class USBserial(tk.Frame):
             self.spsbox.set(self.frequency_map[self.sps])
         if self.chan in self.channel_map:
             self.channelbox.set(self.channel_map[self.chan])
+        self.rangebox.set(self.range_map[self.range_mv])
 
     
     def update(self, e):                                
@@ -1207,7 +1241,7 @@ class Data(tk.Frame):
         self.ax.set_ylabel("Voltage (mV)")
         self.ax.grid(True, which='major', linestyle='-', linewidth=0.6, alpha=0.7)
         if self.channel_count > 1:
-            self.ax.legend(loc='best')
+            self.ax.legend(loc='upper left')
         if self.spectrum_ax is not None:
             if self.secondary_view == 'spectrum':
                 self._styleSpectrumAxes()
@@ -1273,9 +1307,9 @@ class Data(tk.Frame):
                 [], [], color=TRACE_COLOR,
                 label=(f"mu = {mean:.4g} mV\n"
                        f"sigma = {standard_deviation:.4g} mV"))
-            self.spectrum_ax.legend(loc='best')
+            self.spectrum_ax.legend(loc='upper left')
         elif len(channel_data) > 1:
-            self.spectrum_ax.legend(loc='best')
+            self.spectrum_ax.legend(loc='upper left')
         self.spectrum_ax.set_xlabel("Voltage (mV)")
         self.spectrum_ax.set_ylabel("Count")
         self.spectrum_ax.set_title(f"Histogram, latest {format_elapsed(duration)}")
@@ -1417,7 +1451,7 @@ class Data(tk.Frame):
                            else None))
                 max_magnitude = max(max_magnitude, float(np.max(magnitude)))
             if len(spectra) > 1:
-                self.spectrum_ax.legend(loc='best')
+                self.spectrum_ax.legend(loc='upper left')
             self._styleSpectrumAxes()
             self.spectrum_ax.set_title(
                 f"Amplitude spectrum, latest {duration}s")
@@ -1515,7 +1549,7 @@ class Data(tk.Frame):
                 label=(CHANNEL_NAMES[channel]
                        if self.channel_count > 1 else None))
         if self.channel_count > 1:
-            axes.legend(loc='best')
+            axes.legend(loc='upper left')
         axes.set_xlim(-duration, 0)
         axes.set_xlabel("Time (s)")
         axes.set_ylabel("Voltage (mV)")
@@ -1548,7 +1582,7 @@ class Data(tk.Frame):
                 label=(CHANNEL_NAMES[channel] if len(spectra) > 1 else None))
             max_magnitude = max(max_magnitude, float(np.max(magnitude)))
         if len(spectra) > 1:
-            axes.legend(loc='best')
+            axes.legend(loc='upper left')
         axes.set_title(f"Amplitude spectrum, latest {duration}s")
         axes.set_xlabel("Frequency (Hz)")
         axes.set_ylabel("Magnitude (dB)")

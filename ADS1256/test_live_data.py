@@ -5,7 +5,7 @@ import unittest
 import datetime as dt
 from contextlib import redirect_stdout
 from io import StringIO
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -15,6 +15,7 @@ from main import (
     SPECTROGRAM_CMAP,
     SessionSpectrogramRows,
     USBserial,
+    VOLTAGE_RANGE_MAP,
     apply_lowpass_filter,
     build_histogram,
     build_rolling_trace,
@@ -36,6 +37,23 @@ from recording import (
     decode_sps,
     encode_sps,
 )
+
+
+class MockSelector:
+    def __init__(self, values, selected):
+        self.values = list(values)
+        self.selected = selected
+
+    def get(self):
+        return self.selected
+
+    def set(self, value):
+        self.selected = value
+
+    def __getitem__(self, key):
+        if key == 'values':
+            return self.values
+        raise KeyError(key)
 
 
 class ReceiveBufferTests(unittest.TestCase):
@@ -96,6 +114,26 @@ class ReceiveBufferTests(unittest.TestCase):
 
                 self.assertEqual(len(frames), 1)
                 np.testing.assert_array_equal(frames[0][1], expected)
+
+    def test_distinct_channel_signals_remain_distinct_in_traces(self):
+        expected = np.array([
+            [0, 100, -100, 1000],
+            [1, 101, -99, 1001],
+            [0, 100, -100, 1000],
+            [-1, 99, -101, 999],
+        ], dtype='<i4')
+        header = struct.pack('<HHIBBH', 4, 50, 1234, 1, 4, 0)
+        frames = extract_complete_frames(
+            bytearray(header + expected.tobytes()))
+
+        self.assertEqual(len(frames), 1)
+        samples = frames[0][1]
+        self.assertEqual(samples.shape, (4, 4))
+        for channel in range(4):
+            _, trace = build_rolling_trace(
+                [samples], sps=1, duration=4, max_points=4,
+                channel=channel)
+            np.testing.assert_array_equal(trace, expected[:, channel])
 
 
 class BinaryRecordingTests(unittest.TestCase):
@@ -282,6 +320,66 @@ class RollingTraceTests(unittest.TestCase):
 
 
 class QuerySafetyTests(unittest.TestCase):
+    def test_set_command_sends_selected_voltage_range(self):
+        usb = USBserial.__new__(USBserial)
+        usb.streaming = False
+        usb.channel_map = {1: "1", 2: "2", 4: "4"}
+        usb.frequency_map = {50: "50Hz"}
+        usb.range_map = VOLTAGE_RANGE_MAP
+        usb.channelbox = MockSelector(["1", "2", "4"], "4")
+        usb.spsbox = MockSelector(["50Hz"], "50Hz")
+        selected_range = VOLTAGE_RANGE_MAP[312]
+        usb.rangebox = MockSelector(
+            list(VOLTAGE_RANGE_MAP.values()), selected_range)
+        usb.command_ADS = Mock()
+
+        with patch('main.time.sleep'):
+            usb.set_command()
+
+        self.assertEqual(
+            [call.args[0] for call in usb.command_ADS.call_args_list],
+            ["CONF:CHAN 4", "CONF:SPS 50", "CONF:RANGE 312"])
+        self.assertEqual(usb.range_mv, 312)
+
+    def test_get_command_queries_and_displays_voltage_range(self):
+        usb = USBserial.__new__(USBserial)
+        usb.range_map = VOLTAGE_RANGE_MAP
+        usb.frequency_map = {50: "50Hz"}
+        usb.channel_map = {1: "1", 2: "2", 4: "4"}
+        usb.query_ADS = Mock(side_effect=[b"4", b"50", b"2500"])
+        usb.channelbox = Mock()
+        usb.spsbox = Mock()
+        usb.rangebox = Mock()
+        usb.msg = Mock()
+
+        usb.get_command()
+
+        self.assertEqual(
+            [call.args[0] for call in usb.query_ADS.call_args_list],
+            ["CONF:CHAN?", "CONF:SPS?", "CONF:RANGE?"])
+        self.assertEqual(usb.range_mv, 2500)
+        usb.rangebox.set.assert_called_once_with(VOLTAGE_RANGE_MAP[2500])
+        usb.msg.assert_not_called()
+
+    def test_init_ui_exposes_exact_voltage_ranges_as_read_only_selector(self):
+        usb = USBserial.__new__(USBserial)
+        usb.window = Mock()
+        usb._updateStartButtonState = Mock()
+        usb.get_command = Mock()
+
+        with patch('main.tk.LabelFrame'), patch('main.tk.Label'), \
+                patch('main.tk.Checkbutton'), patch('main.tk.Button'), \
+                patch('main.tk.IntVar'), \
+                patch('main.ttk.Combobox') as combo_constructor:
+            usb.initUI()
+
+        self.assertEqual(
+            combo_constructor.call_args_list[-1].kwargs['values'],
+            list(VOLTAGE_RANGE_MAP.values()))
+        self.assertEqual(
+            combo_constructor.call_args_list[-1].kwargs['state'], 'readonly')
+        usb.rangebox.set.assert_called_once_with(VOLTAGE_RANGE_MAP[5000])
+
     def test_queries_are_rejected_during_usb_streaming_without_serial_io(self):
         usb = USBserial.__new__(USBserial)
         usb.ser = Mock(is_open=True)
@@ -388,6 +486,17 @@ class PlotEnhancementTests(unittest.TestCase):
 
 
 class PlotOptionTests(unittest.TestCase):
+    def test_timeseries_legend_is_fixed_at_upper_left(self):
+        data = Data.__new__(Data)
+        data.fig = Figure()
+        data.canvas = None
+        data.secondary_view = None
+        data.channel_count = 4
+
+        data._rebuildPlotAxes()
+
+        self.assertEqual(data.ax.get_legend()._loc, 2)
+
     def test_spectrum_overlay_keeps_each_channel_labeled_and_colored(self):
         data = Data.__new__(Data)
         data.secondary_view = 'spectrum'
@@ -404,6 +513,7 @@ class PlotOptionTests(unittest.TestCase):
         lines = data.spectrum_ax.get_lines()
         self.assertEqual([line.get_label() for line in lines], ['X', 'Y'])
         self.assertEqual([line.get_color() for line in lines], ['red', 'blue'])
+        self.assertEqual(data.spectrum_ax.get_legend()._loc, 2)
 
     def test_secondary_plot_selection_never_exceeds_two_plots(self):
         data = Data.__new__(Data)
