@@ -8,6 +8,27 @@ import numpy as np
 FIXED_FORMAT_STR = '<HHIBBH'
 HEADER = struct.Struct(FIXED_FORMAT_STR)
 LEAP_SECOND_ADJUSTMENT = 27
+SPS_2_5_SENTINEL = 0xFFFF
+
+
+def decode_sps(value):
+    """Convert the on-wire uint16 sample-rate field to its GUI value."""
+    numeric = float(value)
+    if numeric == SPS_2_5_SENTINEL:
+        return 2.5
+    if numeric == 2.5:
+        return 2.5
+    return int(numeric)
+
+
+def encode_sps(value):
+    """Convert a GUI or text sample rate to the on-wire uint16 field."""
+    numeric = float(value)
+    if numeric == 2.5:
+        return SPS_2_5_SENTINEL
+    if not numeric.is_integer():
+        raise ValueError("Only 2.5 Hz has a fractional SPS representation")
+    return int(numeric)
 
 
 class BinaryRecordingWriter:
@@ -21,6 +42,7 @@ class BinaryRecordingWriter:
 
     def write_frame(self, header, samples):
         length, sps, epochtime, gain, channels, reserved = header
+        sps_wire = encode_sps(sps)
         values = np.asarray(samples, dtype='<i4').reshape(-1)
         if values.size != length * channels:
             raise ValueError(
@@ -28,8 +50,10 @@ class BinaryRecordingWriter:
                 f"{length * channels}")
         if self._log is None:
             self._write_metadata(
-                sps, epochtime, gain, channels)
-        self._binary.write(HEADER.pack(*header))
+                    decode_sps(sps), epochtime, gain, channels)
+            wire_header = (
+                length, sps_wire, epochtime, gain, channels, reserved)
+            self._binary.write(HEADER.pack(*wire_header))
         self._binary.write(values.tobytes())
 
     def _write_metadata(self, sps, epochtime, gain, channels):

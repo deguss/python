@@ -30,10 +30,28 @@ from main import (
     SessionSpectrogramBuffer,
     unique_output_path,
 )
-from recording import BinaryRecordingWriter
+from recording import (
+    BinaryRecordingWriter,
+    SPS_2_5_SENTINEL,
+    decode_sps,
+    encode_sps,
+)
 
 
 class ReceiveBufferTests(unittest.TestCase):
+    def test_ffff_sps_sentinel_decodes_as_2_5(self):
+        header = struct.pack(
+            '<HHIBBH', 2, SPS_2_5_SENTINEL, 1234, 1, 1, 0)
+        payload = np.array([1, -2], dtype='<i4').tobytes()
+
+        frames = extract_complete_frames(bytearray(header + payload))
+
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0][1], 2.5)
+        np.testing.assert_array_equal(frames[0][1], [1, -2])
+        self.assertEqual(decode_sps(SPS_2_5_SENTINEL), 2.5)
+        self.assertEqual(encode_sps(2.5), SPS_2_5_SENTINEL)
+
     def test_partial_header_is_retained_until_complete(self):
         header = struct.pack('<HHIBBH', 2, 100, 1234, 1, 1, 0)
         receive_buffer = bytearray(header[:7])
@@ -81,6 +99,26 @@ class ReceiveBufferTests(unittest.TestCase):
 
 
 class BinaryRecordingTests(unittest.TestCase):
+    def test_writer_encodes_2_5_sps_sentinel_and_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'capture_2_5.bin')
+            header = (2, 2.5, 1796132427, 2, 1, 0)
+            writer = BinaryRecordingWriter(path)
+            writer.write_frame(header, np.array([10, 11], dtype='<i4'))
+            writer.close()
+
+            with open(path, 'rb') as binary:
+                raw_header = struct.unpack(
+                    '<HHIBBH', binary.read(12))
+            self.assertEqual(
+                raw_header,
+                (2, SPS_2_5_SENTINEL, 1796132427, 2, 1, 0))
+
+            with open(os.path.splitext(path)[0] + '.txt', 'r') as log:
+                metadata = dict(
+                    line.rstrip().split('=', 1) for line in log)
+            self.assertEqual(metadata['sps'], '2.5')
+
     def test_writer_round_trips_supported_channel_counts_and_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             for channels in (1, 2, 4):

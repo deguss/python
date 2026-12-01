@@ -14,7 +14,7 @@ import time
 import tempfile
 from tkinter import filedialog, messagebox
 from scipy import signal
-from recording import BinaryRecordingWriter
+from recording import BinaryRecordingWriter, decode_sps
 
 
 BUFFERSIZE=50*60
@@ -64,6 +64,8 @@ def extract_complete_frames(rx_buffer):
     consumed = 0
     while len(rx_buffer) - consumed >= HEADER_SIZE:
         header = struct.unpack_from(FIXED_FORMAT_STR, rx_buffer, consumed)
+        header = (header[0], decode_sps(header[1]), header[2],
+                  header[3], header[4], header[5])
         length, channels = header[0], header[4]
         if channels not in (1, 2, 4):
             raise ValueError(f"Unsupported channel count in frame: {channels}")
