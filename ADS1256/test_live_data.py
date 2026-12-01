@@ -30,6 +30,7 @@ from main import (
     SessionSpectrogramBuffer,
     unique_output_path,
 )
+from recording import BinaryRecordingWriter
 
 
 class ReceiveBufferTests(unittest.TestCase):
@@ -64,6 +65,55 @@ class ReceiveBufferTests(unittest.TestCase):
         np.testing.assert_array_equal(frames[0][1], [3, 4])
         self.assertEqual(receive_buffer, b'')
 
+    def test_interleaved_multichannel_payload_is_split_by_sample(self):
+        for channels in (2, 4):
+            with self.subTest(channels=channels):
+                header = struct.pack(
+                    '<HHIBBH', 2, 100, 1234, 1, channels, 0)
+                expected = np.arange(
+                    2 * channels, dtype='<i4').reshape(2, channels)
+                payload = expected.tobytes()
+                frames = extract_complete_frames(
+                    bytearray(header + payload))
+
+                self.assertEqual(len(frames), 1)
+                np.testing.assert_array_equal(frames[0][1], expected)
+
+
+class BinaryRecordingTests(unittest.TestCase):
+    def test_writer_round_trips_supported_channel_counts_and_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for channels in (1, 2, 4):
+                path = os.path.join(directory, f"capture_{channels}.bin")
+                length = 2
+                header = (length, 50, 1796132427, 2, channels, 0)
+                values = np.arange(
+                    length * channels, dtype='<i4') + 10
+                writer = BinaryRecordingWriter(path)
+                writer.write_frame(header, values)
+                writer.close()
+
+                with open(path, 'rb') as binary:
+                    saved_header = binary.read(12)
+                    saved_values = np.frombuffer(
+                        binary.read(), dtype='<i4')
+                self.assertEqual(
+                    struct.unpack('<HHIBBH', saved_header), header)
+                np.testing.assert_array_equal(saved_values, values)
+                self.assertEqual(
+                    os.path.getsize(path), 12 + length * channels * 4)
+
+                with open(os.path.splitext(path)[0] + '.txt', 'r') as log:
+                    metadata = dict(
+                        line.rstrip().split('=', 1) for line in log)
+                self.assertEqual(metadata['start_day'], '2026-12-01')
+                self.assertEqual(metadata['start_time'], '13:40:00')
+                self.assertEqual(metadata['epochtime'], '1796132427')
+                self.assertEqual(metadata['sps'], '50')
+                self.assertEqual(metadata['channels'], str(channels))
+                for channel in range(1, channels + 1):
+                    self.assertEqual(metadata[f'ch{channel}_gain'], '2')
+
 
 class RollingTraceTests(unittest.TestCase):
     def test_trace_uses_recent_window_and_caps_only_display_points(self):
@@ -94,6 +144,19 @@ class RollingTraceTests(unittest.TestCase):
         samples = latest_samples(chunks, sps=2, duration=3)
 
         np.testing.assert_array_equal(samples, np.arange(4, 10))
+
+    def test_latest_samples_preserves_interleaved_channel_alignment(self):
+        chunks = [
+            np.array([[0, 100], [1, 101]]),
+            np.array([[2, 102], [3, 103]])]
+
+        samples = latest_samples(chunks, sps=2, duration=2, channel=None)
+
+        np.testing.assert_array_equal(
+            samples, [[0, 100], [1, 101], [2, 102], [3, 103]])
+        _, second_channel = build_rolling_trace(
+            chunks, sps=2, duration=2, channel=1, max_points=4)
+        np.testing.assert_array_equal(second_channel, [100, 101, 102, 103])
 
     def test_sixty_second_spectrum_uses_sixty_seconds_of_samples(self):
         samples = np.arange(300, dtype=float)
@@ -145,13 +208,16 @@ class RollingTraceTests(unittest.TestCase):
 
     def test_spectrogram_session_reset_discards_old_spooled_rows(self):
         data = Data.__new__(Data)
-        data._session_rows = SessionSpectrogramRows()
-        data._session_rows.append(np.array([1.0, 2.0]))
+        data.channel_count = 1
+        data._session_rows = [SessionSpectrogramRows()]
+        data._session_rows[0].append(np.array([1.0, 2.0]))
 
         data._resetSessionRows()
 
-        self.assertEqual(len(data._session_rows), 0)
-        data._session_rows.close()
+        self.assertEqual(len(data._session_rows), 1)
+        self.assertEqual(len(data._session_rows[0]), 0)
+        for rows in data._session_rows:
+            rows.close()
         self.assertEqual(SPECTROGRAM_CMAP, "viridis")
 
     def test_spectrum_windows_support_long_low_rate_intervals(self):
@@ -284,6 +350,23 @@ class PlotEnhancementTests(unittest.TestCase):
 
 
 class PlotOptionTests(unittest.TestCase):
+    def test_spectrum_overlay_keeps_each_channel_labeled_and_colored(self):
+        data = Data.__new__(Data)
+        data.secondary_view = 'spectrum'
+        data.spectrum_ax = Figure().add_subplot(111)
+        data.canvas = Mock()
+        data._save_after_spectrum = None
+        magnitude = np.array([-20.0, -30.0])
+
+        data._applySpectrum(
+            [(np.array([0.0, 1.0]), magnitude),
+             (np.array([0.0, 1.0]), magnitude - 5)],
+            sps=2, duration=10)
+
+        lines = data.spectrum_ax.get_lines()
+        self.assertEqual([line.get_label() for line in lines], ['X', 'Y'])
+        self.assertEqual([line.get_color() for line in lines], ['red', 'blue'])
+
     def test_secondary_plot_selection_never_exceeds_two_plots(self):
         data = Data.__new__(Data)
         data.secondary_view = None
