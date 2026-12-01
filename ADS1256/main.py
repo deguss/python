@@ -24,6 +24,7 @@ MAX_DISPLAY_POINTS = 5000
 TRACE_COLOR = 'red'
 CHANNEL_NAMES = ('X', 'Y', 'Z', 'A')
 CHANNEL_COLORS = ('red', 'blue', 'green', 'magenta')
+LEGACY_2_5_SPS_KEY = 2
 VOLTAGE_RANGE_MAP = {
     5000: "±5000 mV (PGA 1)",
     2500: "±2500 mV (PGA 2)",
@@ -65,6 +66,23 @@ PLOT_WINDOW_SECONDS = {
 from serial.tools.list_ports import comports
 import serial
 import serial.tools.list_ports
+
+
+def parse_configured_sps(value):
+    """Parse a configured SPS response while retaining the actual 2.5 Hz rate."""
+    numeric = float(value)
+    if numeric in (2, 2.5):
+        return 2.5
+    if not numeric.is_integer():
+        raise ValueError(f"Unsupported sample rate: {numeric}")
+    return numeric
+
+
+def configured_sps_key(sps):
+    """Map an actual sample rate to the GUI/command frequency key."""
+    if sps == 2.5:
+        return LEGACY_2_5_SPS_KEY
+    return int(sps)
 
 
 def extract_complete_frames(rx_buffer):
@@ -577,18 +595,17 @@ class USBserial(tk.Frame):
         print("sending command ", f'CONF:SPS {key_at_index}')
         time.sleep(0.1)
         self.command_ADS(f'CONF:SPS {key_at_index}')
-        self.sps = key_at_index
+        self.sps = 2.5 if key_at_index == LEGACY_2_5_SPS_KEY else key_at_index
 
         print("sending command ", f'CONF:RANGE {range_value}')
         time.sleep(0.1)
         self.command_ADS(f'CONF:RANGE {range_value}')
         self.range_mv = range_value
-            
 
     def get_command(self):
         try:
             chan = int(self.query_ADS("CONF:CHAN?"))
-            sps = int(self.query_ADS("CONF:SPS?"))
+            sps = parse_configured_sps(self.query_ADS("CONF:SPS?"))
             range_mv = int(self.query_ADS("CONF:RANGE?"))
         except (ValueError, RuntimeError) as e:
             self.msg(f"Could not query settings! {e}")
@@ -603,8 +620,9 @@ class USBserial(tk.Frame):
         print(f'channel number {self.chan} determined.')
         print(f'sample rate {self.sps} determined.')
 
-        if self.sps in self.frequency_map:
-            self.spsbox.set(self.frequency_map[self.sps])
+        sps_key = configured_sps_key(self.sps)
+        if sps_key in self.frequency_map:
+            self.spsbox.set(self.frequency_map[sps_key])
         if self.chan in self.channel_map:
             self.channelbox.set(self.channel_map[self.chan])
         self.rangebox.set(self.range_map[self.range_mv])

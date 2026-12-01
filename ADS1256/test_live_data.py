@@ -332,6 +332,7 @@ class QuerySafetyTests(unittest.TestCase):
         usb.rangebox = MockSelector(
             list(VOLTAGE_RANGE_MAP.values()), selected_range)
         usb.command_ADS = Mock()
+        usb.query_ADS = Mock()
 
         with patch('main.time.sleep'):
             usb.set_command()
@@ -339,14 +340,39 @@ class QuerySafetyTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in usb.command_ADS.call_args_list],
             ["CONF:CHAN 4", "CONF:SPS 50", "CONF:RANGE 312"])
+        usb.query_ADS.assert_not_called()
         self.assertEqual(usb.range_mv, 312)
+        self.assertEqual(usb.sps, 50)
 
-    def test_get_command_queries_and_displays_voltage_range(self):
+    def test_set_command_does_not_read_back_2_5_hz_sample_rate(self):
+        usb = USBserial.__new__(USBserial)
+        usb.streaming = False
+        usb.channel_map = {1: "1"}
+        usb.frequency_map = {2: "2.5Hz"}
+        usb.range_map = VOLTAGE_RANGE_MAP
+        usb.channelbox = MockSelector(["1"], "1")
+        usb.spsbox = MockSelector(["2.5Hz"], "2.5Hz")
+        usb.rangebox = MockSelector(
+            list(VOLTAGE_RANGE_MAP.values()), VOLTAGE_RANGE_MAP[5000])
+        usb.command_ADS = Mock()
+        usb.query_ADS = Mock()
+
+        with patch('main.time.sleep'):
+            usb.set_command()
+
+        self.assertEqual(
+            [call.args[0] for call in usb.command_ADS.call_args_list],
+            ["CONF:CHAN 1", "CONF:SPS 2", "CONF:RANGE 5000"])
+        usb.query_ADS.assert_not_called()
+        self.assertEqual(usb.sps, 2.5)
+        self.assertEqual(usb.spsbox.get(), "2.5Hz")
+
+    def test_get_command_queries_and_displays_all_settings(self):
         usb = USBserial.__new__(USBserial)
         usb.range_map = VOLTAGE_RANGE_MAP
-        usb.frequency_map = {50: "50Hz"}
+        usb.frequency_map = {2: "2.5Hz", 50: "50Hz"}
         usb.channel_map = {1: "1", 2: "2", 4: "4"}
-        usb.query_ADS = Mock(side_effect=[b"4", b"50", b"2500"])
+        usb.query_ADS = Mock(side_effect=[b"4", b"2.5", b"2500"])
         usb.channelbox = Mock()
         usb.spsbox = Mock()
         usb.rangebox = Mock()
@@ -357,6 +383,8 @@ class QuerySafetyTests(unittest.TestCase):
         self.assertEqual(
             [call.args[0] for call in usb.query_ADS.call_args_list],
             ["CONF:CHAN?", "CONF:SPS?", "CONF:RANGE?"])
+        self.assertEqual(usb.sps, 2.5)
+        usb.spsbox.set.assert_called_once_with("2.5Hz")
         self.assertEqual(usb.range_mv, 2500)
         usb.rangebox.set.assert_called_once_with(VOLTAGE_RANGE_MAP[2500])
         usb.msg.assert_not_called()
