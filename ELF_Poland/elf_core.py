@@ -15,6 +15,7 @@ import sys
 import io
 import contextlib
 import warnings
+from datetime import datetime, timezone
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -35,11 +36,20 @@ ROWS = ('Bx', 'By', 'H')                       # rows of the spectra figure
 ROW_TITLES = {'Bx': 'Bx (N–S)', 'By': 'By (E–W)',
               'H': 'Total horizontal  √(Sxx + Syy)'}
 COMP_NAMES = {'Bx': 'Bx (N–S)', 'By': 'By (E–W)', 'H': 'total horizontal'}
-
+_TS_1M_DEFAULTS = {
+    'TS_1M_ENABLE': False,
+    'SUBDIR_TS_1M': 'timeseries_1m',
+    'TS_1M_SEC': 60.0,
+    'TS_1M_MAX_POINTS': 12000,
+    'TS_1M_FIGSIZE': (14, 5.5),
+    'TS_1M_DPI': 110,
+}
 
 def apply_config(cfg):
     """Make all UPPER_CASE settings of the config module available as globals of this module."""
+    globals().update(_TS_1M_DEFAULTS)
     globals().update({k: v for k, v in vars(cfg).items() if k.isupper()})
+    
 
 
 def design_filter():
@@ -56,7 +66,8 @@ def design_filter():
             f0 = NOTCH_FREQ_HZ * k
             if f0 >= FS / 2:
                 break
-            q = f0 / NOTCH_BW_HZ                      # constant bandwidth for all notches
+            bw = max(float(NOTCH_BW_HZ), 1e-3)
+            q = f0 / bw
             b, a = signal.iirnotch(f0, q, fs=FS)
             sections.append(signal.tf2sos(b, a))
     return np.vstack(sections) if sections else None
@@ -64,23 +75,74 @@ def design_filter():
 
 def filter_description():
     parts = []
+    mode = 'zero-phase' if globals().get('FILTER_ZERO_PHASE', False) else 'causal'
     if HP_ENABLE:
         parts.append(f'HP {HP_CUTOFF_HZ:g} Hz (n={HP_ORDER})')
     if LP_ENABLE:
         parts.append(f'LP {LP_CUTOFF_HZ:g} Hz (n={LP_ORDER})')
     if NOTCH_ENABLE:
         parts.append(f'notch {NOTCH_FREQ_HZ:g} Hz x{NOTCH_N_HARMONICS} (BW {NOTCH_BW_HZ:g} Hz)')
-    return ', '.join(parts) if parts else 'no filter'
+    if not parts:
+        return 'no filter'
+    return f"{', '.join(parts)} [{mode}]"
+
+
+def _interpolate_bad_samples(x, bad):
+    """Linearly interpolate over isolated bad samples so sharp steps/spikes don't ring IIR filters."""
+    x = np.asarray(x, dtype=np.float64)
+    bad = np.asarray(bad, dtype=bool)
+    if x.size < 2 or not np.any(bad):
+        return x
+    good = np.isfinite(x) & ~bad
+    if not np.any(good):
+        return np.zeros_like(x)
+    idx = np.arange(x.size)
+    out = x.copy()
+    out[~good] = np.interp(idx[~good], idx[good], x[good])
+    return out
+
+
+def clean_before_filter(x, fs):
+    """Optional pre-filter glitch removal prior to IIR filtering."""
+    if not globals().get('PREFILTER_CLEAN_GLITCHES', False) or x.size < 4:
+        return x
+    fin = np.isfinite(x)
+    if not np.any(fin):
+        return x
+    xf = x[fin]
+    med = np.median(xf)
+    mad = np.median(np.abs(xf - med))
+    sigma = 1.4826 * mad if mad > 0 else np.std(xf)
+    bad = np.zeros(x.size, dtype=bool)
+    mad_mult = globals().get('PREFILTER_MAD_MULT', None)
+    abs_pt = globals().get('PREFILTER_ABS_PT', None)
+    if mad_mult is not None and sigma > 0:
+        bad |= np.abs(x - med) > (float(mad_mult) * sigma)
+    if abs_pt is not None:
+        bad |= np.abs(x - med) > float(abs_pt)
+    pad_n = int(round(max(float(globals().get('PREFILTER_PAD_SEC', 0.0)), 0.0) * fs))
+    if pad_n > 0 and np.any(bad):
+        idx_bad = np.flatnonzero(bad)
+        starts = np.maximum(idx_bad - pad_n, 0)
+        ends = np.minimum(idx_bad + pad_n + 1, x.size)
+        padded = np.zeros(x.size, dtype=bool)
+        for s, e in zip(starts, ends):
+            padded[s:e] = True
+        bad = padded
+    return _interpolate_bad_samples(x, bad)
 
 
 def apply_filter(sos, x, zi):
     if sos is None:
         return x, None
+    if globals().get('FILTER_ZERO_PHASE', False):
+        if x.size <= sos.shape[0] * 3:
+            return x, None
+        return signal.sosfiltfilt(sos, x), None
     if zi is None:
         zi = signal.sosfilt_zi(sos) * x[0]
     y, zf = signal.sosfilt(sos, x, zi=zi)
     return y, zf
-
 
 def list_days(root):
     days = sorted(d for d in os.listdir(root)
@@ -115,6 +177,81 @@ def read_file(path):
         return None
     return np.asarray(bx, dtype=np.float64), np.asarray(by, dtype=np.float64)
 
+
+def _parse_utc_sec_of_day(ts_str, day_str):
+    """Parse 'YYYY-MM-DD HH:MM:SS' (or 'HH:MM:SS') in UTC -> seconds relative to day_str 00:00:00 UTC."""
+    s = ts_str.strip()
+    if len(s) <= 8:
+        s = f'{day_str[:4]}-{day_str[4:6]}-{day_str[6:]} {s}'
+    dt = datetime.strptime(s, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    d0 = datetime.strptime(day_str, '%Y%m%d').replace(tzinfo=timezone.utc)
+    return (dt - d0).total_seconds()
+
+
+def detect_spike_mask(xs, t0_sec, day_str, fs):
+    """Return boolean mask (length = min channel length) of transient/spike samples."""
+    nmin = min(len(xs[ch]) for ch in CHANNELS)
+    mask = np.zeros(nmin, dtype=bool)
+    if not SPIKE_EXCLUDE_ENABLE or nmin == 0:
+        return mask
+
+    for ch in CHANNELS:
+        x = np.asarray(xs[ch][:nmin], dtype=np.float64)
+        fin = np.isfinite(x)
+        if not np.any(fin):
+            mask |= True
+            continue
+        xf = x[fin]
+        med = np.median(xf)
+        mad = np.median(np.abs(xf - med))
+        sigma = 1.4826 * mad if mad > 0 else np.std(xf)
+
+        ch_bad = np.zeros(nmin, dtype=bool)
+        if SPIKE_MAD_MULT is not None and sigma > 0:
+            ch_bad |= np.abs(x - med) > (SPIKE_MAD_MULT * sigma)
+        if SPIKE_ABS_PT is not None:
+            ch_bad |= np.abs(x - med) > float(SPIKE_ABS_PT)
+        if SPIKE_DIFF_MAD_MULT is not None and nmin > 1:
+            dx = np.abs(np.diff(x, prepend=x[0]))
+            d_fin = dx[fin]
+            d_med = np.median(d_fin)
+            d_mad = np.median(np.abs(d_fin - d_med))
+            d_sig = 1.4826 * d_mad if d_mad > 0 else np.std(d_fin)
+            if d_sig > 0:
+                ch_bad |= (dx - d_med) > (SPIKE_DIFF_MAD_MULT * d_sig)
+
+        mask |= ch_bad
+
+    # Optional explicit UTC windows for this file [t0_sec, t0_sec + nmin/fs)
+    if SPIKE_EXCLUDE_WINDOWS:
+        file_start = float(t0_sec)
+        file_end = file_start + nmin / fs
+        for w_start_str, w_dur in SPIKE_EXCLUDE_WINDOWS:
+            w0 = _parse_utc_sec_of_day(w_start_str, day_str)
+            w1 = w0 + float(w_dur)
+            ov0 = max(w0, file_start)
+            ov1 = min(w1, file_end)
+            if ov1 > ov0:
+                i0 = max(int(np.floor((ov0 - file_start) * fs)), 0)
+                i1 = min(int(np.ceil((ov1 - file_start) * fs)), nmin)
+                if i1 > i0:
+                    mask[i0:i1] = True
+
+    # Expand flagged samples by SPIKE_PAD_SEC on both sides
+    pad_n = int(round(max(SPIKE_PAD_SEC, 0.0) * fs))
+    if pad_n > 0 and np.any(mask):
+        #kernel = np.ones(2 * pad_n + 1, dtype=int)
+        #mask = np.convolve(mask.astype(int), kernel, mode='same') > 0
+        #scipy.ndimage.binary_dilation(mask, structure=np.ones(2 * pad_n + 1, dtype=bool))
+        idx_bad = np.flatnonzero(mask)
+        starts = np.maximum(idx_bad - pad_n, 0)
+        ends = np.minimum(idx_bad + pad_n + 1, nmin)
+        padded = np.zeros(nmin, dtype=bool)
+        for s, e in zip(starts, ends):
+            padded[s:e] = True
+        mask = padded
+
+    return mask
 
 def process_day(day, day_dir):
     files = list_files(day_dir)
@@ -162,6 +299,7 @@ def process_day(day, day_dir):
                     zi=None, offset=None, tc=[], mn=[], mx=[]) for ch in CHANNELS}
     acc['Sxy'] = np.zeros((n_tbins, f_sel.size), dtype=complex)    # cross-spectrum sum
     acc['resp2'] = resp2
+    acc['ts1m'] = []    # list of (t_start_sec, bx_chunk, by_chunk)
     prev_t0 = None
     n_ok = 0
 
@@ -187,33 +325,78 @@ def process_day(day, day_dir):
                     a['tc'].append(np.array([np.nan]))
                     a['mn'].append(np.array([np.nan]))
                     a['mx'].append(np.array([np.nan]))
+            x = clean_before_filter(x, FS)
             x, a['zi'] = apply_filter(sos, x, a['zi'])
             xs[ch] = x
+        # ---- collect 60 s chunks for timeseries_1m (no spike exclusion) ----
+        if TS_1M_ENABLE:
+            nmin_1m = min(xs['Bx'].size, xs['By'].size)
+            chunk_n = max(int(round(TS_1M_SEC * FS)), 1)
+            n_chunks = nmin_1m // chunk_n
+            for k in range(n_chunks):
+                i0 = k * chunk_n
+                i1 = i0 + chunk_n
+                t_chunk = t0 + k * TS_1M_SEC
+                acc['ts1m'].append((
+                    t_chunk,
+                    xs['Bx'][i0:i1].copy(),
+                    xs['By'][i0:i1].copy(),
+                ))            
 
-            # ---- min/max envelope for the time series ----
-            nbins = x.size // ts_nb
-            if nbins > 0:
-                seg = x[:nbins * ts_nb].reshape(nbins, ts_nb)
-                a['mn'].append(seg.min(axis=1))
-                a['mx'].append(seg.max(axis=1))
-                a['tc'].append((t0 + (np.arange(nbins) + 0.5) * ts_nb / FS) / 3600.0)
-
-        # ---- segment FFTs of both channels -> PSDs and cross-spectrum, binned in time ----
+        # ---- time-domain spike detection & clean-segment spectral accumulation ----
         nmin = min(xs['Bx'].size, xs['By'].size)
-        if nmin >= nperseg:
-            Zx, tseg = seg_fft(xs['Bx'][:nmin])
-            Zy, _ = seg_fft(xs['By'][:nmin])
-            idx = np.clip(((t0 + tseg) // SPEC_AVG_SEC).astype(int), 0, n_tbins - 1)
-            np.add.at(acc['Bx']['S'], idx, fac * np.abs(Zx) ** 2)
-            np.add.at(acc['By']['S'], idx, fac * np.abs(Zy) ** 2)
-            np.add.at(acc['Sxy'], idx, fac * np.conj(Zx) * Zy)
-            np.add.at(acc['Bx']['n'], idx, 1.0)
-            np.add.at(acc['By']['n'], idx, 1.0)
+        if nmin > 0:
+            bad_mask = detect_spike_mask(xs, t0, day, FS)
+
+            # Time-series min/max envelope (optionally masking out spike samples)
+            for ch in CHANNELS:
+                a = acc[ch]
+                x_ts = xs[ch][:nmin].copy()
+                if SPIKE_MASK_TS_PLOT and np.any(bad_mask):
+                    x_ts[bad_mask] = np.nan
+                nbins = x_ts.size // ts_nb
+                if nbins > 0:
+                    seg = x_ts[:nbins * ts_nb].reshape(nbins, ts_nb)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore', RuntimeWarning)
+                        mn_b = np.nanmin(seg, axis=1)
+                        mx_b = np.nanmax(seg, axis=1)
+                    a['mn'].append(mn_b)
+                    a['mx'].append(mx_b)
+                    a['tc'].append((t0 + (np.arange(nbins) + 0.5) * ts_nb / FS) / 3600.0)
+
+            if nmin >= nperseg:
+                vx = sliding_window_view(xs['Bx'][:nmin], nperseg)[::hop]
+                vy = sliding_window_view(xs['By'][:nmin], nperseg)[::hop]
+                tseg = (np.arange(vx.shape[0]) * hop + nperseg / 2) / FS
+
+                if SPIKE_EXCLUDE_ENABLE:
+                    vbad = sliding_window_view(bad_mask[:nmin], nperseg)[::hop]
+                    good_seg = vbad.sum(axis=1) <= int(SPIKE_MAX_SEG_BAD)
+                else:
+                    good_seg = np.ones(vx.shape[0], dtype=bool)
+
+                if np.any(good_seg):
+                    vx = vx[good_seg]
+                    vy = vy[good_seg]
+                    tseg = tseg[good_seg]
+                    if DETREND in ('constant', 'linear'):
+                        vx = signal.detrend(vx, type=DETREND, axis=1)
+                        vy = signal.detrend(vy, type=DETREND, axis=1)
+                    Zx = np.fft.rfft(vx * win, axis=1)[:, fmask]
+                    Zy = np.fft.rfft(vy * win, axis=1)[:, fmask]
+                    idx = np.clip(((t0 + tseg) // SPEC_AVG_SEC).astype(int), 0, n_tbins - 1)
+                    np.add.at(acc['Bx']['S'], idx, fac * np.abs(Zx) ** 2)
+                    np.add.at(acc['By']['S'], idx, fac * np.abs(Zy) ** 2)
+                    np.add.at(acc['Sxy'], idx, fac * np.conj(Zx) * Zy)
+                    np.add.at(acc['Bx']['n'], idx, 1.0)
+                    np.add.at(acc['By']['n'], idx, 1.0)
 
     if n_ok == 0:
         return None
     print(f'  {n_ok}/{len(files)} files processed')
     return f_sel, acc
+
 
 
 def find_asd_peaks(f, asd):

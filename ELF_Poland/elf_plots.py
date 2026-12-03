@@ -132,6 +132,61 @@ def plot_timeseries(day, acc, outpath):
     fig.savefig(outpath, dpi=TS_DPI)
     plt.close(fig)
 
+def plot_timeseries_1m(day, acc, out_dir):
+    """Save one 60-second Bx/By time-series PNG per chunk into out_dir."""
+    chunks = acc.get('ts1m', [])
+    if not chunks:
+        return 0
+    os.makedirs(out_dir, exist_ok=True)
+    fdesc = filter_description()
+    n_saved = 0
+
+    for t_start, bx, by in chunks:
+        hh = int(t_start // 3600)
+        mm = int((t_start % 3600) // 60)
+        ss = int(round(t_start % 60))
+        stamp = f'{hh:02d}{mm:02d}{ss:02d}'
+        outpath = os.path.join(out_dir, f'{day}_{stamp}_1m.png')
+
+        n = min(bx.size, by.size)
+        bx, by = bx[:n], by[:n]
+        step = max(int(np.ceil(n / max(TS_1M_MAX_POINTS // 2, 1))), 1)
+
+        fig, axes = plt.subplots(2, 1, figsize=TS_1M_FIGSIZE, sharex=True)
+        for ax, sig, ch, col in zip(axes, (bx, by), ('Bx (N–S)', 'By (E–W)'), ('navy', 'darkred')):
+            if step == 1:
+                t = np.arange(n) / FS
+                ax.plot(t, sig, color=col, lw=0.6)
+            else:
+                nb = n // step
+                seg = sig[:nb * step].reshape(nb, step)
+                tc = (np.arange(nb) + 0.5) * step / FS
+                mn, mx = seg.min(axis=1), seg.max(axis=1)
+                ax.fill_between(tc, mn, mx, color=col, alpha=0.35, linewidth=0)
+                ax.plot(tc, mn, color=col, lw=0.4)
+                ax.plot(tc, mx, color=col, lw=0.4)
+            rms = float(np.std(sig))
+            pp = float(np.ptp(sig))
+            ax.text(0.01, 0.92, f'rms {rms:.3g} pT   p-p {pp:.3g} pT',
+                    transform=ax.transAxes, fontsize=8, va='top',
+                    bbox=dict(fc='w', ec='none', alpha=0.8))
+            ax.set_ylabel(f'{ch}\n(pT)')
+            ax.grid(True, alpha=0.3)
+
+        axes[-1].set_xlim(0, TS_1M_SEC)
+        axes[-1].set_xlabel('Time since minute start (s)')
+        axes[0].set_title(
+            f'{day[:4]}-{day[4:6]}-{day[6:]} {hh:02d}:{mm:02d}:{ss:02d} UTC  '
+            f'({TS_1M_SEC:g} s, {fdesc}, fs={FS:.2f} Hz)',
+            fontsize=10,
+        )
+        fig.tight_layout()
+        fig.savefig(outpath, dpi=TS_1M_DPI)
+        plt.close(fig)
+        n_saved += 1
+
+    return n_saved    
+
 
 def plot_polarization(day, f_sel, acc, freqs, outpath):
     """Per line / mode (one column each): bearing vs time (colour = degree of polarization),

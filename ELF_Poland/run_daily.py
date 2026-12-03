@@ -21,7 +21,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 CFG_NAME = sys.argv[1] if len(sys.argv) > 1 else 'schumann'
-#CFG_NAME = 'subhertz'
+CFG_NAME = 'schumann'
 C = importlib.import_module(f'cfg_{CFG_NAME}')
 
 import elf_core as core
@@ -54,6 +54,9 @@ def main():
     for day in days:
         spec_png = os.path.join(d_spec, f'{day}_spectra.png')
         ts_png = os.path.join(d_ts, f'{day}_timeseries.png')
+        d_ts1m = os.path.join(out_dir, getattr(C, 'SUBDIR_TS_1M', 'timeseries_1m'))
+        if getattr(C, 'TS_1M_ENABLE', False):
+            os.makedirs(d_ts1m, exist_ok=True)        
         pol_png = os.path.join(d_pol, f'{day}_polarization.png')
         sr_png = os.path.join(d_srt, f'{day}_trace.png')
         sr_cache = os.path.join(d_src, f'{day}.npz')
@@ -72,6 +75,9 @@ def main():
         plots.plot_timeseries(day, acc, ts_png)
         saved = [os.path.join(C.SUBDIR_SPECTRA, os.path.basename(spec_png)),
                  os.path.join(C.SUBDIR_TIMESERIES, os.path.basename(ts_png))]
+        if getattr(C, 'TS_1M_ENABLE', False):
+            n_1m = plots.plot_timeseries_1m(day, acc, d_ts1m)
+            saved.append(f'{getattr(C, "SUBDIR_TS_1M", "timeseries_1m")}/ ({n_1m} plots)')
         if C.POL_ENABLE:
             freqs = C.POL_FREQS if C.POL_FREQS else [fp for fp, _ in sp['peaks']['H']]
             if plots.plot_polarization(day, f_sel, acc, freqs, pol_png):

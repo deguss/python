@@ -11,7 +11,10 @@ SUBDIR_SR_AMPLITUDE = 'ELF_amplitude'
 SUBDIR_SR_TRACE     = 'ELF_trace'
 SUBDIR_SR_CACHE     = 'ELF_cache'
 
-HP_ENABLE        = False        # high-pass (removes drift / residual DC)
+HP_ENABLE        = True        # high-pass (removes drift / residual DC)
+HP_CUTOFF_HZ     = 0.005          # [Hz]
+HP_ORDER         = 4            # Butterworth order
+
 LP_ENABLE        = False         # low-pass
 NOTCH_ENABLE     = False        # mains hum removal
 
@@ -25,6 +28,11 @@ FMIN          = 0             # plotted frequency range [Hz]
 FMAX          = 1.0
 SPEC_AVG_SEC  = 300.0            # time resolution of the dynamic spectrum [s]
                                 # (PSD segments are averaged within these bins)
+
+SPIKE_ABS_PT = 5000.0
+SPIKE_MAD_MULT = 100.0
+SPIKE_DIFF_MAD_MULT = 100.0
+SPIKE_MAX_SEG_BAD = 500
 
 # ---- Spectra figure ---------------------------------------------------------
 SPEC_FREQ_LOG = False           # log frequency axis for the dynamic spectrum
@@ -81,8 +89,8 @@ POL_SCATTER_BINS     = 8        # amplitude bins of the trend line in that scatt
 
 # ---- Schumann resonance analysis (heading + peak tracking) ------------------
 SR_ENABLE        = True
-SR_MODES_HZ      = (7.8, 14.1, 20.3)     # nominal frequencies of the first 3 Schumann modes
-SR_SEARCH_HZ     = ((6.3, 9.3), (12.3, 15.8), (18.3, 22.3))   # peak search / fit window per mode
+SR_MODES_HZ      = (0.1, 0.2, 0.3)     # nominal frequencies of the first 3 Schumann modes
+SR_SEARCH_HZ     = ((0.09, 0.11), (0.19, 0.21), (0.29, 0.31))   # peak search / fit window per mode
 SR_BAND_HZ       = 2.0                   # width of the band around each nominal frequency used
                                          # for bearing and band ASD [Hz]
 SR_LINE_MASK     = ((16.67, 0.4),)   # (centre, half-width) [Hz] of man-made lines that
@@ -132,7 +140,10 @@ SEGMENTS = (
 #    dict(start='2026-11-16 17:59:30', dur=60, filter=dict(lp=25.0),   title='1800 turning off'),
 #    dict(start='2026-11-16 18:05:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
 #    dict(start='2026-11-16 18:30:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
-   dict(start='2026-11-24 11:30:00', dur=120,  filter=dict(lp=25.0),  title='chasing'),  
+   dict(start='2026-12-01 14:00:00', dur=120,  filter=dict(lp=25.0),  title='chasing'),
+   dict(start='2026-12-01 14:00:00', dur=120,  filter=dict(lp=2.0),  title='chasing'),  
+   dict(start='2026-12-01 14:00:00', dur=120,  filter=dict(lp=250.0),  title='chasing'),  
+   
 )
 SEG_DIR         = 'segments'     # sub-folder of OUTPUT_DIR
 SEG_HODOGRAPH   = True           # extra panel: Bx-vs-By trajectory (polarization ellipse)

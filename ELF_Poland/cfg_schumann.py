@@ -4,13 +4,13 @@ Edit the values here; cfg_mains.py takes everything from this file and overrides
 """
 
 # ---- Input / output ---------------------------------------------------------
-DATA_ROOT   = 'egzotakert'   # folder containing the YYYYMMDD directories
+DATA_ROOT   = 'bukkos_teto'   # folder containing the YYYYMMDD directories
 OUTPUT_DIR  = DATA_ROOT         # base output folder (relative paths are taken relative
                                 # to the folder of this script)
 SUBDIR_SPECTRA      = 'spectra'
 SUBDIR_TIMESERIES   = 'timeseries'
 SUBDIR_POLARIZATION = 'polarization'
-DAYS        = None #['20261116', '20261117']              # None = all days found, or e.g. ['20261024', '20261025']
+DAYS = ['20261201'] #None #['20261116', '20261117']              # None = all days found, or e.g. ['20261024', '20261025']
 SKIP_EXISTING = False           # True: skip a day if all its PNGs already exist
 
 FS           = 1250e3 / 416          # sampling frequency roughly 3000 [Hz]
@@ -22,21 +22,56 @@ REMOVE_DC     = True            # the calibrated ADC data has a large offset (mi
                                 # offset = mean of the first valid file of the day
 
 # ---- Filtering (applied to spectra, time series and polarization) -----------
-# Filter state is carried over between consecutive files (no edge transients
-# at the 5-minute boundaries); it is reset after a gap in the data.
 # NOTE: both channels get the identical filter, so the phase/angle relation is kept.
+FILTER_ZERO_PHASE = True       # True: sosfiltfilt per contiguous block (eliminates phase
+                                # distortion & symmetric pre/post-ringing, at cost of block edges);
+                                # False: causal sosfilt carrying zi across contiguous files.
+                                
 HP_ENABLE        = False        # high-pass (removes drift / residual DC)
 HP_CUTOFF_HZ     = 0.5          # [Hz]
 HP_ORDER         = 2            # Butterworth order
 
-LP_ENABLE        = False         # low-pass
+LP_ENABLE        = True         # low-pass
 LP_CUTOFF_HZ     = 25.0         # -3 dB corner [Hz]
-LP_ORDER         = 8            # Butterworth order (higher = steeper)
+LP_ORDER         = 4           # Butterworth order (higher = steeper)
 
 NOTCH_ENABLE     = True        # mains hum removal
 NOTCH_FREQ_HZ    = 16.67         # fundamental of the mains hum [Hz]
 NOTCH_N_HARMONICS = 1           # 3 -> 50, 100, 150 Hz
 NOTCH_BW_HZ      = 1.0          # -3 dB width of each notch [Hz]
+
+# Optional pre-filter glitch/step interpolation so sharp spikes don't ring the IIR filter
+PREFILTER_CLEAN_GLITCHES = False
+PREFILTER_MAD_MULT       = 25.0
+PREFILTER_ABS_PT         = 5000.0
+PREFILTER_PAD_SEC        = 0.02
+
+# ---- Time-domain spike / transient exclusion --------------------------------
+SPIKE_EXCLUDE_ENABLE = False
+SPIKE_MAD_MULT       = 20.0       # flag samples where |x - median(x)| > mult * sigma_MAD
+SPIKE_ABS_PT         = 5000.0     # or flag samples exceeding this |pT| (None to disable)
+SPIKE_DIFF_MAD_MULT  = 25.0       # catch fast steps/glitches via |diff(x)| (None to disable)
+SPIKE_PAD_SEC        = 0.05       # guard margin [s] before & after each flagged sample
+SPIKE_MAX_SEG_BAD    = 25          # max flagged samples allowed inside one FFT segment
+                                  # (0 = drop segment if even 1 sample is flagged)
+SPIKE_MASK_TS_PLOT   = True       # NaN-out flagged samples in min/max time-series envelope
+
+# Optional explicit UTC windows to always exclude (e.g. long saturation/recovery tails):
+# tuple of (start_utc_str, duration_sec), e.g.:
+# SPIKE_EXCLUDE_WINDOWS = (
+#     ('2026-11-28 19:39:55', 65.0),
+#     ('2026-11-30 20:40:55', 75.0),
+# )
+SPIKE_EXCLUDE_WINDOWS = ()
+
+
+# ---- 60-second time series figures ------------------------------------------
+TS_1M_ENABLE     = True
+SUBDIR_TS_1M     = 'timeseries_1m'
+TS_1M_SEC        = 60.0            # chunk duration [s]
+TS_1M_MAX_POINTS = 12000           # downsample above this (min/max envelope); ~180k raw at 3 kHz
+TS_1M_FIGSIZE    = (14, 5.5)
+TS_1M_DPI        = 110
 
 # ---- Spectral estimation ----------------------------------------------------
 NFFT          = 2**14           # FFT size [samples]  2**14-> df = FS/NFFT = 0.183 Hz
@@ -159,7 +194,12 @@ SEGMENTS = (
 #    dict(start='2026-11-16 17:59:30', dur=60, filter=dict(lp=25.0),   title='1800 turning off'),
 #    dict(start='2026-11-16 18:05:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
 #    dict(start='2026-11-16 18:30:00', dur=60, filter=dict(lp=25.0),   title='10s wave chasing'),
-   dict(start='2026-11-24 11:30:00', dur=120,  filter=dict(lp=25.0),  title='chasing'),  
+#    dict(start='2026-11-24 13:07:05', dur=1,  filter=dict(lp=25.0),  title='chasing'),    
+#    dict(start='2026-11-27 14:05:00', dur=300,  filter=dict(lp=25.0),  title='chasing'),
+#    dict(start='2026-11-28 19:35:00', dur=600,  filter=dict(lp=25.0),  title='chasing'),
+#     dict(start='2026-11-30 20:40:00', dur=300,  filter=dict(lp=25.0),  title='chasing'),
+     dict(start='2026-12-01 14:00:00', dur=30,  filter=dict(lp=25.0),  title='chasing'),
+     dict(start='2026-12-01 16:00:00', dur=15,  filter=dict(lp=25.0),  title='chasing'),
 )
 SEG_DIR         = 'segments'     # sub-folder of OUTPUT_DIR
 SEG_HODOGRAPH   = True           # extra panel: Bx-vs-By trajectory (polarization ellipse)
